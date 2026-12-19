@@ -6,6 +6,16 @@
 #include <limits>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#if defined(AQUAMARINE_HAS_SYSTEMD)
+#include <systemd/sd-bus.h>
+#endif
+#endif
 
 using namespace Aquamarine;
 using namespace Hyprutils::Memory;
@@ -250,7 +260,62 @@ bool Aquamarine::CDRMCommitThread::submitting() const {
     return m_activeRequest.has_value();
 }
 
+namespace {
+#if defined(__linux__)
+    void promoteCommitThreadPriority() {
+        pthread_setname_np(pthread_self(), "aq-drm-commit");
+        prctl(PR_SET_TIMERSLACK, 10'000, 0, 0, 0);
+
+        const int minPrio = sched_get_priority_min(SCHED_RR);
+        if (minPrio < 0)
+            return;
+
+        sched_param sp{};
+        sp.sched_priority = minPrio;
+        if (sched_setscheduler(0, SCHED_RR | SCHED_RESET_ON_FORK, &sp) == 0)
+            return;
+
+#if defined(AQUAMARINE_HAS_SYSTEMD)
+        sd_bus* bus = nullptr;
+        if (sd_bus_open_system(&bus) < 0 || !bus)
+            return;
+        sd_bus_set_method_call_timeout(bus, 250'000);
+
+        constexpr const char* RTKIT_SVC   = "org.freedesktop.RealtimeKit1";
+        constexpr const char* RTKIT_PATH  = "/org/freedesktop/RealtimeKit1";
+        constexpr const char* RTKIT_IFACE = "org.freedesktop.RealtimeKit1";
+
+        int32_t               maxPrio    = 0;
+        int64_t               maxRtTime  = 0;
+        const bool            haveLimits = sd_bus_get_property_trivial(bus, RTKIT_SVC, RTKIT_PATH, RTKIT_IFACE, "MaxRealtimePriority", nullptr, 'i', &maxPrio) >= 0 &&
+            sd_bus_get_property_trivial(bus, RTKIT_SVC, RTKIT_PATH, RTKIT_IFACE, "RTTimeUSecMax", nullptr, 'x', &maxRtTime) >= 0 && maxPrio >= 1 && maxRtTime > 0;
+
+        if (haveLimits) {
+            rlimit rl{};
+            if (getrlimit(RLIMIT_RTTIME, &rl) == 0) {
+                const auto cap = static_cast<rlim_t>(maxRtTime);
+                if (rl.rlim_cur > cap || rl.rlim_max > cap) {
+                    rl.rlim_max = std::min(rl.rlim_max, cap);
+                    rl.rlim_cur = std::min(rl.rlim_cur, rl.rlim_max);
+                    setrlimit(RLIMIT_RTTIME, &rl);
+                }
+            }
+
+            const auto tid  = static_cast<uint64_t>(syscall(SYS_gettid));
+            const auto prio = static_cast<uint32_t>(std::clamp(static_cast<int32_t>(minPrio), 1, maxPrio));
+            sd_bus_call_method(bus, RTKIT_SVC, RTKIT_PATH, RTKIT_IFACE, "MakeThreadRealtime", nullptr, nullptr, "tu", tid, prio);
+        }
+
+        sd_bus_flush_close_unref(bus);
+#endif
+    }
+#endif
+}
+
 void Aquamarine::CDRMCommitThread::run() {
+#if defined(__linux__)
+    promoteCommitThreadPriority();
+#endif
     while (true) {
         CUniquePointer<SDRMCommitThreadRequest> request;
         {

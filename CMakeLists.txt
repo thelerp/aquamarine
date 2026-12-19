@@ -77,6 +77,11 @@ pkg_check_modules(epoll IMPORTED_TARGET epoll-shim)
 if(NOT HAS_TIMERFD AND epoll_FOUND)
   target_link_libraries(aquamarine PkgConfig::epoll)
 endif()
+pkg_check_modules(libsystemd IMPORTED_TARGET libsystemd)
+if(libsystemd_FOUND)
+  target_compile_definitions(aquamarine PRIVATE AQUAMARINE_HAS_SYSTEMD)
+  target_link_libraries(aquamarine PkgConfig::libsystemd)
+endif()
 
 # Bind our own calls to our own functions. Otherwise a host exporting a symbol
 # with the same name would interpose it.

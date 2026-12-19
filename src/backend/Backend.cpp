@@ -7,8 +7,8 @@
 #include <hyprutils/os/FileDescriptor.hpp>
 #include <algorithm>
 #include <ranges>
-#include <sys/timerfd.h>
-#include <ctime>
+#include <sys/eventfd.h>
+#include <cerrno>
 #include <cstring>
 #include <xf86drm.h>
 #include <fcntl.h>
@@ -20,21 +20,6 @@ using namespace Hyprutils::Memory;
 using namespace Hyprutils::OS;
 using namespace Aquamarine;
 #define SP CSharedPointer
-
-#define TIMESPEC_NSEC_PER_SEC 1000000000LL
-
-static void timespecAddNs(timespec* pTimespec, int64_t delta) {
-    int delta_ns_low = delta % TIMESPEC_NSEC_PER_SEC;
-    int delta_s_high = delta / TIMESPEC_NSEC_PER_SEC;
-
-    pTimespec->tv_sec += delta_s_high;
-
-    pTimespec->tv_nsec += (long)delta_ns_low;
-    if (pTimespec->tv_nsec >= TIMESPEC_NSEC_PER_SEC) {
-        pTimespec->tv_nsec -= TIMESPEC_NSEC_PER_SEC;
-        ++pTimespec->tv_sec;
-    }
-}
 
 static const char* backendTypeToName(eBackendType type) {
     switch (type) {
@@ -104,8 +89,8 @@ Hyprutils::Memory::CSharedPointer<CBackend> Aquamarine::CBackend::create(const s
         }
     }
 
-    // create a timerfd for idle events
-    backend->idle.fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+    // create an eventfd for idle events (zero spurious wakeups, single-write signaling)
+    backend->idle.fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 
     return backend;
 }
@@ -273,22 +258,20 @@ const std::vector<SP<IBackendImplementation>>& Aquamarine::CBackend::getImplemen
 }
 
 void Aquamarine::CBackend::addIdleEvent(SP<std::function<void(void)>> fn) {
-    auto r = idle.pending.emplace_back(fn);
+    const bool wasEmpty = idle.pending.empty();
+    idle.pending.emplace_back(std::move(fn));
 
-    updateIdleTimer();
+    if (wasEmpty)
+        updateIdleTimer();
 }
 
 void Aquamarine::CBackend::updateIdleTimer() {
-    uint64_t ADD_NS = idle.pending.empty() ? TIMESPEC_NSEC_PER_SEC * 240ULL /* 240s, 4 mins */ : 0;
+    if (idle.pending.empty() || idle.fd < 0)
+        return;
 
-    timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    timespecAddNs(&now, ADD_NS);
-
-    itimerspec ts = {.it_value = now};
-
-    if (timerfd_settime(idle.fd, TFD_TIMER_ABSTIME, &ts, nullptr))
-        log(AQ_LOG_ERROR, std::format("backend: failed to arm timerfd: {}", strerror(errno)));
+    const uint64_t one = 1;
+    if (write(idle.fd, &one, sizeof(one)) < 0 && errno != EAGAIN)
+        log(AQ_LOG_ERROR, std::format("backend: failed to signal idle eventfd: {}", strerror(errno)));
 }
 
 void Aquamarine::CBackend::removeIdleEvent(SP<std::function<void(void)>> pfn) {
@@ -296,14 +279,13 @@ void Aquamarine::CBackend::removeIdleEvent(SP<std::function<void(void)>> pfn) {
 }
 
 void Aquamarine::CBackend::dispatchIdle() {
-    if (!CFileDescriptor::isReadable(idle.fd))
-        log(AQ_LOG_ERROR, std::format("dispatchIdle: dispatched an non readable idle event on fd : {}", idle.fd));
-    else {
-        uint64_t expirations;
-        read(idle.fd, &expirations, sizeof(expirations));
+    if (idle.fd >= 0) {
+        uint64_t expirations = 0;
+        while (read(idle.fd, &expirations, sizeof(expirations)) == sizeof(expirations))
+            ;
     }
 
-    auto cpy = idle.pending;
+    auto cpy = std::move(idle.pending);
     idle.pending.clear();
 
     for (auto const& i : cpy) {
@@ -311,7 +293,8 @@ void Aquamarine::CBackend::dispatchIdle() {
             (*i)();
     }
 
-    updateIdleTimer();
+    if (!idle.pending.empty())
+        updateIdleTimer();
 }
 
 void Aquamarine::CBackend::onNewGpu(std::string path) {
@@ -329,6 +312,8 @@ void Aquamarine::CBackend::onNewGpu(std::string path) {
     }
 
     implementations.emplace_back(ref);
+    if (primaryDrm)
+        primaryDrm->updateSecondaryRendererState();
     events.pollFDsChanged.emit();
 
     ref->onReady();        // Renderer created here
