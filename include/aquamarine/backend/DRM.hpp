@@ -295,22 +295,23 @@ namespace Aquamarine {
     };
 
     struct SDRMConnectorCommitData {
-        Hyprutils::Memory::CSharedPointer<CDRMFB> mainFB, cursorFB;
-        COutputState::SInternalState              outputState;
-        Hyprutils::Math::Vector2D                 cursorPos, cursorHotspot;
-        bool                                      cursorVisible    = false;
-        bool                                      modeset          = false;
-        bool                                      blocking         = false;
-        uint32_t                                  flags            = 0;
-        bool                                      test             = false;
-        bool                                      enabled          = false;
-        uint32_t                                  committed        = 0;
-        bool                                      primaryFBChanged = false, cursorFBChanged = false;
-        DRMFBList                                 retiredFBs;
-        Hyprutils::Math::CRegion                  damage;
-        drmModeModeInfo                           modeInfo;
-        std::optional<Hyprutils::Math::Mat3x3>    ctm;
-        std::optional<hdr_output_metadata>        hdrMetadata;
+        Hyprutils::Memory::CSharedPointer<CDRMFB>            mainFB, cursorFB;
+        COutputState::SInternalState                         outputState;
+        Hyprutils::Math::Vector2D                            cursorPos, cursorHotspot;
+        bool                                                 cursorVisible    = false;
+        bool                                                 modeset          = false;
+        bool                                                 blocking         = false;
+        uint32_t                                             flags            = 0;
+        bool                                                 test             = false;
+        bool                                                 enabled          = false;
+        uint32_t                                             committed        = 0;
+        bool                                                 primaryFBChanged = false, cursorFBChanged = false;
+        DRMFBList                                            retiredFBs;
+        Hyprutils::Math::CRegion                             damage;
+        std::optional<std::chrono::steady_clock::time_point> targetPresentation;
+        drmModeModeInfo                                      modeInfo;
+        std::optional<Hyprutils::Math::Mat3x3>               ctm;
+        std::optional<hdr_output_metadata>                   hdrMetadata;
 
         struct {
             uint32_t gammaLut   = 0;
@@ -416,6 +417,14 @@ namespace Aquamarine {
             uint32_t          crtcID      = 0;
             bool              propsCached = false;
             eOutputColorRange colorRange  = AQ_OUTPUT_COLOR_RANGE_AUTO;
+
+            bool              planeCached      = false;
+            uint32_t          planeID          = 0;
+            uint32_t          planeCrtcID      = 0;
+            uint32_t          planeWidth       = 0;
+            uint32_t          planeHeight      = 0;
+            eOutputColorRange planeColorRange  = AQ_OUTPUT_COLOR_RANGE_AUTO;
+            bool              planeHasFbDamage = true;
         } atomic;
 
         union UDRMConnectorProps {

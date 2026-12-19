@@ -242,9 +242,9 @@ Aquamarine::CGBMBuffer::CGBMBuffer(const SAllocatorBufferParams& params, Hypruti
                                         drmModifierToName(attrs.modifier)));
 
     if (params.scanout && !MULTIGPU && swapchain->backendImpl->type() == AQ_BACKEND_DRM) {
-        // clear the buffer using the DRM renderer to avoid uninitialized mem
+        // Legacy KMS may scan out uninitialized buffers before the first draw; atomic KMS always renders first.
         auto impl = (CDRMBackend*)swapchain->backendImpl.get();
-        if (impl->rendererState.renderer)
+        if (!impl->atomic && impl->rendererState.renderer)
             impl->rendererState.renderer->clearBuffer(this);
     }
 }

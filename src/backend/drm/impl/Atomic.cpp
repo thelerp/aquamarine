@@ -6,16 +6,44 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <sys/mman.h>
-#include <sstream>
 #include <optional>
+#include <sstream>
 #include "Shared.hpp"
 #include "../Props.hpp"
+#include "../SyncDeadline.hpp"
 #include "aquamarine/output/Output.hpp"
 
 using namespace Aquamarine;
 using namespace Hyprutils::Memory;
 using namespace Hyprutils::Math;
 #define SP CSharedPointer
+
+namespace {
+    constexpr uint32_t CURSOR_ONLY_PROPS = COutputState::AQ_OUTPUT_STATE_CURSOR_POS | COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE;
+
+    bool               isCursorOnlyCommit(uint32_t committed) noexcept {
+        return (committed & CURSOR_ONLY_PROPS) != 0 && (committed & ~CURSOR_ONLY_PROPS) == 0;
+    }
+
+    void updatePrimaryPlaneCache(SDRMConnector& conn, uint32_t planeID, uint32_t crtcID, const SDRMConnectorCommitData& data, bool hadFbDamage) {
+        if (!data.modeset && isCursorOnlyCommit(data.committed))
+            return;
+
+        if (data.enabled && data.mainFB) {
+            if (const auto BUFFER = data.mainFB->buffer.lock()) {
+                conn.atomic.planeCached      = true;
+                conn.atomic.planeID          = planeID;
+                conn.atomic.planeCrtcID      = crtcID;
+                conn.atomic.planeWidth       = sc<uint32_t>(BUFFER->size.x);
+                conn.atomic.planeHeight      = sc<uint32_t>(BUFFER->size.y);
+                conn.atomic.planeColorRange  = data.outputState.colorRange;
+                conn.atomic.planeHasFbDamage = hadFbDamage;
+                return;
+            }
+        }
+        conn.atomic.planeCached = false;
+    }
+}
 
 Aquamarine::CDRMAtomicRequest::CDRMAtomicRequest(Hyprutils::Memory::CWeakPointer<CDRMBackend> backend_) : backend(backend_), req(drmModeAtomicAlloc()) {
     if (!req)
@@ -228,15 +256,18 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
     bool           maxBpcEmitted  = false;
 
     if (enable) {
-        drmModeModeInfo* currentMode = connector->getCurrentMode();
-        bool             modeDiffers = true;
-        if (currentMode) {
-            modeDiffers = memcmp(currentMode, &data.modeInfo, sizeof(drmModeModeInfo)) != 0;
-            free(currentMode);
-        }
+        bool modeDiffers = false;
+        if (forceConnProps) {
+            drmModeModeInfo* currentMode = connector->getCurrentMode();
+            modeDiffers                  = true;
+            if (currentMode) {
+                modeDiffers = memcmp(currentMode, &data.modeInfo, sizeof(drmModeModeInfo)) != 0;
+                free(currentMode);
+            }
 
-        if (modeDiffers)
-            addConnectorModeset(connector, data);
+            if (modeDiffers)
+                addConnectorModeset(connector, data);
+        }
 
         // Setup HDR
         if (connector->props.values.max_bpc && connector->maxBpcBounds.at(0) && connector->maxBpcBounds.at(1) && !connector->maxBpcFailed) {
@@ -290,7 +321,8 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
     data.atomic.contentType   = newContentType;
     data.atomic.crtcID        = newCrtcID;
 
-    add(connector->crtc->id, connector->crtc->props.values.active, enable);
+    if (forceConnProps || (enable != (connector->atomic.crtcID != 0)))
+        add(connector->crtc->id, connector->crtc->props.values.active, enable);
 
     if (enable) {
         if (connector->output->supportsExplicit && data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_OUT_FENCE)
@@ -305,16 +337,45 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
         if (connector->crtc->props.values.ctm && data.atomic.ctmd)
             add(connector->crtc->id, connector->crtc->props.values.ctm, data.atomic.ctmBlob);
 
-        if (connector->crtc->props.values.vrr_enabled)
-            add(connector->crtc->id, connector->crtc->props.values.vrr_enabled, (uint64_t)STATE.adaptiveSync);
+        const bool CURSOR_ONLY_COMMIT = !forceConnProps && isCursorOnlyCommit(data.committed);
 
-        planeProps(connector->crtc->primary, data.mainFB, connector->crtc->id, {}, STATE.colorRange);
+        if (!CURSOR_ONLY_COMMIT) {
+            if (connector->crtc->props.values.vrr_enabled && (forceConnProps || connector->atomic.vrrEnabled != STATE.adaptiveSync))
+                add(connector->crtc->id, connector->crtc->props.values.vrr_enabled, (uint64_t)STATE.adaptiveSync);
 
-        if (connector->output->supportsExplicit && (data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) && STATE.explicitInFence >= 0)
-            add(connector->crtc->primary->id, connector->crtc->primary->props.values.in_fence_fd, STATE.explicitInFence);
+            bool planeStaticCached = false;
+            bool prevHasFbDamage   = true;
+            if (!forceConnProps && connector->atomic.planeCached && data.mainFB && connector->crtc->primary) {
+                if (const auto BUFFER = data.mainFB->buffer.lock()) {
+                    const uint32_t w = sc<uint32_t>(BUFFER->size.x);
+                    const uint32_t h = sc<uint32_t>(BUFFER->size.y);
+                    if (connector->atomic.planeID == connector->crtc->primary->id && connector->atomic.planeCrtcID == connector->crtc->id && connector->atomic.planeWidth == w &&
+                        connector->atomic.planeHeight == h && connector->atomic.planeColorRange == STATE.colorRange) {
+                        planeStaticCached = true;
+                        prevHasFbDamage   = connector->atomic.planeHasFbDamage;
+                    }
+                }
+            }
 
-        if (connector->crtc->primary->props.values.fb_damage_clips)
-            add(connector->crtc->primary->id, connector->crtc->primary->props.values.fb_damage_clips, data.atomic.fbDamage);
+            if (planeStaticCached)
+                add(connector->crtc->primary->id, connector->crtc->primary->props.values.fb_id, data.mainFB->id);
+            else
+                planeProps(connector->crtc->primary, data.mainFB, connector->crtc->id, {}, STATE.colorRange);
+
+            const bool hasExplicitFence = connector->output->supportsExplicit && (data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) && STATE.explicitInFence >= 0;
+            if (hasExplicitFence)
+                add(connector->crtc->primary->id, connector->crtc->primary->props.values.in_fence_fd, STATE.explicitInFence);
+            else if (!data.test && data.mainFB && connector->output) {
+                if (const auto BUFFER = data.mainFB->buffer.lock()) {
+                    const auto deadline = data.targetPresentation.has_value() ? data.targetPresentation : connector->output->nextVBlank();
+                    if (deadline.has_value())
+                        DRMUtil::setSyncDeadline(BUFFER.get(), *deadline);
+                }
+            }
+
+            if (connector->crtc->primary->props.values.fb_damage_clips && (forceConnProps || data.atomic.fbDamage != 0 || prevHasFbDamage))
+                add(connector->crtc->primary->id, connector->crtc->primary->props.values.fb_damage_clips, data.atomic.fbDamage);
+        }
     } else {
         planeProps(connector->crtc->primary, nullptr, 0, {});
     }
@@ -432,6 +493,7 @@ void Aquamarine::CDRMAtomicRequest::rollback(SDRMConnectorCommitData& data) {
     rollbackBlob(&conn->crtc->atomic.ctm, data.atomic.ctmBlob);
     rollbackBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
     destroyBlob(data.atomic.fbDamage);
+    conn->atomic.planeCached = false;
 }
 
 void Aquamarine::CDRMAtomicRequest::apply(SDRMConnectorCommitData& data) {
@@ -447,6 +509,7 @@ void Aquamarine::CDRMAtomicRequest::apply(SDRMConnectorCommitData& data) {
     commitBlob(&conn->crtc->atomic.gammaLut, data.atomic.gammaLut);
     commitBlob(&conn->crtc->atomic.ctm, data.atomic.ctmBlob);
     commitBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
+    const bool hadFbDamage = data.atomic.fbDamage != 0;
     destroyBlob(data.atomic.fbDamage);
 
     if (data.test)
@@ -463,6 +526,8 @@ void Aquamarine::CDRMAtomicRequest::apply(SDRMConnectorCommitData& data) {
         conn->output->vrrActive = conn->atomic.vrrEnabled;
     if (data.atomic.ctmd)
         conn->crtc->atomic.ctmStateKnown = true;
+    if (conn->crtc && conn->crtc->primary)
+        updatePrimaryPlaneCache(*conn, conn->crtc->primary->id, conn->crtc->id, data, hadFbDamage);
 }
 
 Aquamarine::CDRMAtomicImpl::CDRMAtomicImpl(Hyprutils::Memory::CSharedPointer<CDRMBackend> backend_) : backend(backend_) {
@@ -599,9 +664,13 @@ bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPoin
         if (data.damage.empty())
             data.atomic.fbDamage = 0;
         else {
-            TRACE(connector->backend->backend->log(AQ_LOG_TRACE, std::format("atomic drm: clipping damage to pixel size {}", MODE->pixelSize)));
-            std::vector<pixman_box32_t> rects = data.damage.copy().intersect(CBox{{}, MODE->pixelSize}).getRects();
-            if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, rects.data(), sizeof(pixman_box32_t) * rects.size(), &data.atomic.fbDamage)) {
+            const auto CLIP_SIZE = (data.mainFB && data.mainFB->buffer) ? data.mainFB->buffer->size : MODE->pixelSize;
+            TRACE(connector->backend->backend->log(AQ_LOG_TRACE, std::format("atomic drm: clipping damage to pixel size {}", CLIP_SIZE)));
+            std::vector<pixman_box32_t> rects = data.damage.copy().intersect(CBox{{}, CLIP_SIZE}).getRects();
+            const bool fullPlane = rects.size() == 1 && rects[0].x1 <= 0 && rects[0].y1 <= 0 && rects[0].x2 >= sc<int32_t>(CLIP_SIZE.x) && rects[0].y2 >= sc<int32_t>(CLIP_SIZE.y);
+            if (rects.empty() || fullPlane)
+                data.atomic.fbDamage = 0;
+            else if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, rects.data(), sizeof(pixman_box32_t) * rects.size(), &data.atomic.fbDamage)) {
                 connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to create a damage blob");
                 return false;
             }
@@ -694,6 +763,10 @@ bool Aquamarine::CDRMAtomicImpl::reset() {
     if (ok) {
         for (auto const& crtc : backend->crtcs) {
             crtc->atomic.ctmStateKnown = false;
+        }
+        for (auto const& conn : backend->connectors) {
+            conn->atomic.propsCached = false;
+            conn->atomic.planeCached = false;
         }
     }
 

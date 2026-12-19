@@ -975,6 +975,16 @@ bool Aquamarine::CDRMBackend::updateSecondaryRendererState(DRMFBList* deferred) 
         return true;
 
     if (!primary) {
+        if (atomic) {
+            const bool hasSecondaryDRM = std::ranges::any_of(backend->getImplementations(), [this](const auto& impl) {
+                if (!impl || impl->type() != AQ_BACKEND_DRM)
+                    return false;
+                return impl.get() != this;
+            });
+            if (!hasSecondaryDRM)
+                return true;
+        }
+
         if (rendererState.renderer && rendererState.allocator)
             return true;
 
@@ -1796,15 +1806,7 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
 
     backend->backend->log(AQ_LOG_DEBUG, std::format("drm: Plane {} has {} formats", id, plane->count_formats));
 
-    for (size_t i = 0; i < plane->count_formats; ++i) {
-        if (type != DRM_PLANE_TYPE_CURSOR)
-            formats.emplace_back(SDRMFormat{.drmFormat = plane->formats[i], .modifiers = {DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID}});
-        else
-            formats.emplace_back(SDRMFormat{.drmFormat = plane->formats[i], .modifiers = {DRM_FORMAT_MOD_LINEAR}});
-
-        TRACE(backend->backend->log(AQ_LOG_TRACE, std::format("drm: | Format {}", fourccToName(plane->formats[i]))));
-    }
-
+    bool populatedFromInFormats = false;
     if (props.values.in_formats && backend->drmProps.supportsAddFb2Modifiers) {
         backend->backend->log(AQ_LOG_DEBUG, "drm: Plane: checking for modifiers");
 
@@ -1830,9 +1832,22 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
                 formats.emplace_back(SDRMFormat{.drmFormat = iter.fmt, .modifiers = {iter.mod}});
             else if (std::ranges::find(it->modifiers, iter.mod) == it->modifiers.end())
                 it->modifiers.emplace_back(iter.mod);
+
+            populatedFromInFormats = true;
         }
 
         drmModeFreePropertyBlob(blob);
+    }
+
+    if (!populatedFromInFormats) {
+        for (size_t i = 0; i < plane->count_formats; ++i) {
+            if (type != DRM_PLANE_TYPE_CURSOR)
+                formats.emplace_back(SDRMFormat{.drmFormat = plane->formats[i], .modifiers = {DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID}});
+            else
+                formats.emplace_back(SDRMFormat{.drmFormat = plane->formats[i], .modifiers = {DRM_FORMAT_MOD_LINEAR}});
+
+            TRACE(backend->backend->log(AQ_LOG_TRACE, std::format("drm: | Format {}", fourccToName(plane->formats[i]))));
+        }
     }
 
     if (props.values.size_hints && type == DRM_PLANE_TYPE_CURSOR)
@@ -3294,11 +3309,17 @@ std::optional<std::chrono::steady_clock::time_point> Aquamarine::CDRMOutput::nex
             return std::nullopt;
 
         const auto MONOTONIC_NOW = std::chrono::seconds{monotonicNow.tv_sec} + std::chrono::nanoseconds{monotonicNow.tv_nsec};
-        const auto NEXT          = OutputTiming::predictNextVBlank(std::chrono::nanoseconds{lastVblankNs}, MONOTONIC_NOW, REFRESH_PERIOD);
-        if (!NEXT)
+        const auto LAST_VBLANK   = std::chrono::nanoseconds{lastVblankNs};
+        auto       next          = OutputTiming::predictNextVBlank(LAST_VBLANK, MONOTONIC_NOW, REFRESH_PERIOD);
+        if (!next && LAST_VBLANK.count() > 0 && MONOTONIC_NOW >= LAST_VBLANK && (MONOTONIC_NOW - LAST_VBLANK) < std::chrono::seconds{5}) {
+            const auto ELAPSED = MONOTONIC_NOW - LAST_VBLANK;
+            const auto CYCLES  = (ELAPSED / REFRESH_PERIOD) + 1;
+            next               = LAST_VBLANK + CYCLES * REFRESH_PERIOD;
+        }
+        if (!next)
             continue;
 
-        const auto RESULT = OutputTiming::toSteadyClock(*NEXT, MONOTONIC_NOW, STEADY_BEFORE, STEADY_AFTER);
+        const auto RESULT = OutputTiming::toSteadyClock(*next, MONOTONIC_NOW, STEADY_BEFORE, STEADY_AFTER);
         if (RESULT)
             return RESULT;
     }
@@ -3380,6 +3401,8 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
     if (!atomicImpl)
         return {.error = ENOTSUP};
 
+    data.targetPresentation = options.targetPresentation;
+
     uint32_t atomicFlags   = 0;
     auto     atomicRequest = atomicImpl->prepareAsync(connector, data, atomicFlags);
     if (!atomicRequest)
@@ -3414,8 +3437,16 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
     request->ownerID            = asyncOwnerID;
     request->queueKey           = connector->crtc->id;
     request->targetPresentation = options.targetPresentation;
-    if (options.targetPresentation)
-        request->submitAt = *options.targetPresentation - backend->commitLeadTime;
+    if (options.targetPresentation) {
+        auto        leadTime = backend->commitLeadTime;
+        const auto& modeInfo = asyncDataPtr->commitData.modeInfo;
+        if (modeInfo.clock > 0 && modeInfo.htotal > 0 && modeInfo.vtotal > modeInfo.vdisplay) {
+            // Mode vblank duration plus 1ms scheduling slack, clamped to [1.2ms, 4.0ms].
+            const int64_t vblankUs = (sc<int64_t>(modeInfo.vtotal - modeInfo.vdisplay) * sc<int64_t>(modeInfo.htotal) * 1000LL) / sc<int64_t>(modeInfo.clock);
+            leadTime               = std::chrono::microseconds{std::clamp<int64_t>(vblankUs + 1000LL, 1200LL, 4000LL)};
+        }
+        request->submitAt = *options.targetPresentation - leadTime;
+    }
     request->data = std::move(asyncData);
 
     const auto COMMIT_ID = backend->commitThread->enqueue(std::move(request));
@@ -3671,14 +3702,31 @@ uint32_t Aquamarine::CDRMFB::submitBuffer() {
         mods[i] = attrs.modifier;
     }
 
+    auto opaqueFallbackFormat = [](uint32_t fmt) -> uint32_t {
+        switch (fmt) {
+            case DRM_FORMAT_ARGB8888: return DRM_FORMAT_XRGB8888;
+            case DRM_FORMAT_ABGR8888: return DRM_FORMAT_XBGR8888;
+            case DRM_FORMAT_RGBA8888: return DRM_FORMAT_RGBX8888;
+            case DRM_FORMAT_BGRA8888: return DRM_FORMAT_BGRX8888;
+            case DRM_FORMAT_ARGB2101010: return DRM_FORMAT_XRGB2101010;
+            case DRM_FORMAT_ABGR2101010: return DRM_FORMAT_XBGR2101010;
+            default: return 0;
+        }
+    };
+
     if (backend->drmProps.supportsAddFb2Modifiers && attrs.modifier != DRM_FORMAT_MOD_INVALID) {
         TRACE(backend->backend->log(AQ_LOG_TRACE,
                                     std::format("drm: Using drmModeAddFB2WithModifiers to import buffer into KMS: Size {} with format {} and mod 0x{:x} : {}", attrs.size,
                                                 fourccToName(attrs.format), attrs.modifier, drmModifierToName(attrs.modifier))));
         if (drmModeAddFB2WithModifiers(backend->gpu->fd, attrs.size.x, attrs.size.y, attrs.format, boHandles.data(), attrs.strides.data(), attrs.offsets.data(), mods.data(),
                                        &newID, DRM_MODE_FB_MODIFIERS)) {
-            backend->backend->log(AQ_LOG_ERROR, "drm: Failed to submit a buffer with drmModeAddFB2WithModifiers");
-            return 0;
+            const uint32_t opaqueFmt = opaqueFallbackFormat(attrs.format);
+            if (!opaqueFmt ||
+                drmModeAddFB2WithModifiers(backend->gpu->fd, attrs.size.x, attrs.size.y, opaqueFmt, boHandles.data(), attrs.strides.data(), attrs.offsets.data(), mods.data(),
+                                           &newID, DRM_MODE_FB_MODIFIERS)) {
+                backend->backend->log(AQ_LOG_ERROR, "drm: Failed to submit a buffer with drmModeAddFB2WithModifiers");
+                return 0;
+            }
         }
     } else {
         if (attrs.modifier != DRM_FORMAT_MOD_INVALID && attrs.modifier != DRM_FORMAT_MOD_LINEAR) {
@@ -3691,8 +3739,11 @@ uint32_t Aquamarine::CDRMFB::submitBuffer() {
                                                 fourccToName(attrs.format), attrs.modifier, drmModifierToName(attrs.modifier))));
 
         if (drmModeAddFB2(backend->gpu->fd, attrs.size.x, attrs.size.y, attrs.format, boHandles.data(), attrs.strides.data(), attrs.offsets.data(), &newID, 0)) {
-            backend->backend->log(AQ_LOG_ERROR, "drm: Failed to submit a buffer with drmModeAddFB2");
-            return 0;
+            const uint32_t opaqueFmt = opaqueFallbackFormat(attrs.format);
+            if (!opaqueFmt || drmModeAddFB2(backend->gpu->fd, attrs.size.x, attrs.size.y, opaqueFmt, boHandles.data(), attrs.strides.data(), attrs.offsets.data(), &newID, 0)) {
+                backend->backend->log(AQ_LOG_ERROR, "drm: Failed to submit a buffer with drmModeAddFB2");
+                return 0;
+            }
         }
     }
 
