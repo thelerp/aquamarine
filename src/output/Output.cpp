@@ -4,6 +4,8 @@
 #include <bit>
 #include <cerrno>
 #include <fcntl.h>
+#include <unistd.h>
+#include <utility>
 
 using namespace Aquamarine;
 
@@ -75,8 +77,17 @@ bool Aquamarine::IOutput::destroy() {
     return false;
 }
 
+Aquamarine::COutputState::~COutputState() {
+    if (internalState.explicitOutFence >= 0) {
+        close(internalState.explicitOutFence);
+        internalState.explicitOutFence = -1;
+    }
+}
+
 Aquamarine::COutputState::CSnapshot::CSnapshot(const COutputState* owner, const SInternalState& state, const std::array<uint64_t, 17>& generations) :
     m_owner(owner), m_state(state), m_generations(generations) {
+    m_state.explicitOutFence = -1;
+
     if (!(m_state.committed & AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) || m_state.explicitInFence < 0)
         return;
 
@@ -226,10 +237,22 @@ void Aquamarine::COutputState::enableExplicitOutFenceForNextCommit() {
     markCommitted(AQ_OUTPUT_STATE_EXPLICIT_OUT_FENCE);
 }
 
+Hyprutils::OS::CFileDescriptor Aquamarine::COutputState::takeExplicitOutFence() {
+    return Hyprutils::OS::CFileDescriptor{std::exchange(internalState.explicitOutFence, -1)};
+}
+
 void Aquamarine::COutputState::resetExplicitFences() {
-    // fences are now used, let's reset them to not confuse ourselves later.
-    internalState.explicitInFence  = -1;
-    internalState.explicitOutFence = -1;
+    internalState.explicitInFence = -1;
+    if (internalState.explicitOutFence >= 0) {
+        close(internalState.explicitOutFence);
+        internalState.explicitOutFence = -1;
+    }
+}
+
+void Aquamarine::COutputState::setExplicitOutFence(int32_t fenceFD) {
+    if (internalState.explicitOutFence >= 0 && internalState.explicitOutFence != fenceFD)
+        close(internalState.explicitOutFence);
+    internalState.explicitOutFence = fenceFD;
 }
 
 void Aquamarine::COutputState::setCTM(const Hyprutils::Math::Mat3x3& ctm) {

@@ -27,6 +27,7 @@ namespace Aquamarine {
         void                                                               pinBuffers();
         void                                                               releasePins();
         void                                                               rollbackMgpu();
+        bool                                                               patchLateCursor() const noexcept;
         IDRMCommitSubmitter::SResult                                       submit(int drmFD, uint64_t commitID) const noexcept;
 
         Hyprutils::Memory::CUniquePointer<COutputState::CSnapshot>         snapshot;

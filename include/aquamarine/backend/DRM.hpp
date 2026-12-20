@@ -96,6 +96,7 @@ namespace Aquamarine {
         bool dead = false;
 
       private:
+        CDRMFB() = default;
         CDRMFB(Hyprutils::Memory::CSharedPointer<IBuffer> buffer_, Hyprutils::Memory::CWeakPointer<CDRMBackend> backend_);
         uint32_t submitBuffer();
         void     import();
@@ -105,6 +106,8 @@ namespace Aquamarine {
         struct {
             Hyprutils::Signal::CHyprSignalListener destroyBuffer;
         } listeners;
+
+        friend class CDRMSafetyTestHelper;
     };
 
     struct SDRMLayer {
@@ -299,6 +302,7 @@ namespace Aquamarine {
         COutputState::SInternalState                         outputState;
         Hyprutils::Math::Vector2D                            cursorPos, cursorHotspot;
         bool                                                 cursorVisible    = false;
+        bool                                                 deferCursorPos   = false;
         bool                                                 modeset          = false;
         bool                                                 blocking         = false;
         uint32_t                                             flags            = 0;
@@ -566,6 +570,7 @@ namespace Aquamarine {
         Hyprutils::Memory::CSharedPointer<CDRMDumbAllocator>          dumbAllocator;
         bool                                                          cpuCopyFallback = false;
         bool                                                          recheckQueued   = false;
+        bool                                                          dead            = false;
 
         bool                                                          atomic = false;
 
@@ -596,5 +601,6 @@ namespace Aquamarine {
         friend class CDRMAtomicRequest;
         friend class CDRMLease;
         friend class CGBMBuffer;
+        friend class CDRMSafetyTestHelper;
     };
 };

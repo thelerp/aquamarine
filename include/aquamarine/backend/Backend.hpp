@@ -196,5 +196,6 @@ namespace Aquamarine {
         } m_sEventLoopInternals;
 
         friend class CDRMBackend;
+        friend class CDRMSafetyTestHelper;
     };
 };

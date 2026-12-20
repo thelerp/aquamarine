@@ -162,6 +162,11 @@ CDRMAtomicRequest::SAsyncResult Aquamarine::CDRMAtomicRequest::submitAsync(int d
 
 void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc,
                                                Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange) {
+    planePropsImpl(plane, fb, crtc, pos, colorRange, true);
+}
+
+void Aquamarine::CDRMAtomicRequest::planePropsImpl(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc,
+                                                   Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange, bool emitPos) {
 
     if (failed)
         return;
@@ -213,7 +218,8 @@ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer
             add(plane->id, plane->props.values.color_range, *rangeVal);
     }
 
-    planePropsPos(plane, pos);
+    if (emitPos)
+        planePropsPos(plane, pos);
 }
 
 void Aquamarine::CDRMAtomicRequest::planePropsPos(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Math::Vector2D pos) {
@@ -410,8 +416,9 @@ void Aquamarine::CDRMAtomicRequest::addConnectorCursor(Hyprutils::Memory::CShare
                 if (!data.cursorVisible)
                     planeProps(connector->crtc->cursor, nullptr, 0, {});
                 else
-                    planeProps(connector->crtc->cursor, data.cursorFB, connector->crtc->id, data.cursorPos - data.cursorHotspot);
-            } else if (data.cursorVisible)
+                    planePropsImpl(connector->crtc->cursor, data.cursorFB, connector->crtc->id, data.cursorPos - data.cursorHotspot, AQ_OUTPUT_COLOR_RANGE_AUTO,
+                                   !data.deferCursorPos);
+            } else if (data.cursorVisible && !data.deferCursorPos)
                 planePropsPos(connector->crtc->cursor, data.cursorPos - data.cursorHotspot);
         }
     } else
@@ -494,6 +501,20 @@ void Aquamarine::CDRMAtomicRequest::rollback(SDRMConnectorCommitData& data) {
     rollbackBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
     destroyBlob(data.atomic.fbDamage);
     conn->atomic.planeCached = false;
+}
+
+void Aquamarine::CDRMAtomicRequest::cleanupTest(SDRMConnectorCommitData& data) {
+    destroyBlob(data.atomic.modeBlob);
+    destroyBlob(data.atomic.gammaLut);
+    destroyBlob(data.atomic.degammaLut);
+    destroyBlob(data.atomic.ctmBlob);
+    destroyBlob(data.atomic.hdrBlob);
+    destroyBlob(data.atomic.fbDamage);
+    data.atomic = {};
+}
+
+int Aquamarine::CDRMAtomicRequest::propertyCount() const noexcept {
+    return req ? drmModeAtomicGetCursor(req) : 0;
 }
 
 void Aquamarine::CDRMAtomicRequest::apply(SDRMConnectorCommitData& data) {
@@ -693,7 +714,7 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
         flags |= DRM_MODE_ATOMIC_TEST_ONLY;
     if (data.modeset)
         flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
-    if (!data.blocking && !data.test)
+    if ((!data.blocking || data.test) && !data.modeset)
         flags |= DRM_MODE_ATOMIC_NONBLOCK;
 
     bool                             ok = request.commit(flags);
@@ -735,7 +756,9 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
     }
 
     auto& completed = retry ? *retry : request;
-    if (ok)
+    if (data.test)
+        completed.cleanupTest(data);
+    else if (ok)
         completed.apply(data);
     else
         completed.rollback(data);

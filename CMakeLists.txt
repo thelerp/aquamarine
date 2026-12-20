@@ -176,6 +176,15 @@ add_test(
   COMMAND commitThread "commitThread")
 add_dependencies(tests commitThread)
 
+add_executable(drmSafety "tests/DRMSafety.cpp")
+target_include_directories(drmSafety PRIVATE "./src/backend/drm" "./src/include")
+target_link_libraries(drmSafety PRIVATE PkgConfig::deps aquamarine)
+add_test(
+  NAME "drmSafety"
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/tests
+  COMMAND drmSafety "drmSafety")
+add_dependencies(tests drmSafety)
+
 # Installation
 install(TARGETS aquamarine)
 install(DIRECTORY "include/aquamarine" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

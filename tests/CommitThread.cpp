@@ -207,9 +207,15 @@ int main() {
 
     auto cancellation = std::async(std::launch::async, [&thread] { return thread->cancelOwner(9); });
     EXPECT(cancellation.wait_for(20ms) == std::future_status::timeout, true);
+
+    auto cancelledOwner = makeRequest(9, 50, 901);
+    EXPECT(thread->enqueue(std::move(cancelledOwner)).has_value(), false);
+    EXPECT(!!cancelledOwner, true);
+
     submitterPtr->unblock();
     EXPECT(cancellation.wait_for(2s) == std::future_status::ready, true);
     EXPECT(cancellation.get(), 1U);
+    EXPECT(thread->cancelledOwnersCount(), 0U);
     EXPECT(waitForResults(thread->completionFD()), true);
     results = thread->drainResults();
     EXPECT(results.size(), 2U);
@@ -219,9 +225,9 @@ int main() {
     EXPECT(resultFor(results, ACTIVE)->status, CDRMCommitThread::AQ_DRM_COMMIT_THREAD_SUBMITTED);
     EXPECT(resultFor(results, ACTIVE_FOLLOWER)->status, CDRMCommitThread::AQ_DRM_COMMIT_THREAD_CANCELLED);
 
-    auto cancelledOwner = makeRequest(9, 50, 901);
-    EXPECT(thread->enqueue(std::move(cancelledOwner)).has_value(), false);
-    EXPECT(!!cancelledOwner, true);
+    for (uint64_t owner = 1000; owner < 11000; ++owner)
+        EXPECT(thread->cancelOwner(owner), 0U);
+    EXPECT(thread->cancelledOwnersCount(), 0U);
 
     auto future       = makeRequest(8, 40, 800);
     future->submitAt  = std::chrono::steady_clock::now() + 1h;
@@ -354,6 +360,59 @@ int main() {
     EXPECT(pausing.get(), true);
     EXPECT(barrierThread->resumeQueue(140), true);
     barrierThread->stopAndDrain();
+
+    // Watchdog recovery test: dropped pageflip must unblock queue and report timeout
+    auto watchdogSubmitter    = makeUnique<CFakeCommitSubmitter>();
+    auto watchdogSubmitterPtr = watchdogSubmitter.get();
+    auto watchdogThread       = CDRMCommitThread::create(std::move(watchdogSubmitter), 40ms);
+    EXPECT(!!watchdogThread, true);
+
+    const auto WD_FIRST  = enqueue(*watchdogThread, makeRequest(20, 200, 2000));
+    const auto WD_SECOND = enqueue(*watchdogThread, makeRequest(21, 200, 2001));
+    EXPECT(WD_FIRST != 0, true);
+    EXPECT(WD_SECOND > WD_FIRST, true);
+    EXPECT(watchdogSubmitterPtr->waitForSubmissions(1), true);
+    EXPECT(waitForResults(watchdogThread->completionFD()), true);
+    auto wdResults = watchdogThread->drainResults();
+    EXPECT(wdResults.size(), 1U);
+    EXPECT(watchdogThread->blockedQueuesCount(), 1U);
+    EXPECT(watchdogSubmitterPtr->waitForSubmissions(2, 10ms), false);
+
+    // Do not call releaseQueue(200, WD_FIRST): watchdog must fire and unblock WD_SECOND
+    EXPECT(watchdogSubmitterPtr->waitForSubmissions(2, 1000ms), true);
+    EXPECT(waitForResults(watchdogThread->completionFD()), true);
+    wdResults       = watchdogThread->drainResults();
+    auto wdTimeouts = watchdogThread->drainTimeouts();
+    EXPECT(wdResults.size(), 1U);
+    EXPECT(resultFor(wdResults, WD_SECOND) != nullptr, true);
+    EXPECT(wdTimeouts.size(), 1U);
+    if (wdTimeouts.size() == 1U) {
+        EXPECT(wdTimeouts.at(0).queueKey, 200U);
+        EXPECT(wdTimeouts.at(0).commitID, WD_FIRST);
+        EXPECT(wdTimeouts.at(0).ownerID, 20U);
+    }
+
+    // Empty-queue watchdog test: WD_SECOND also times out even with no queued follower
+    EXPECT(waitForResults(watchdogThread->completionFD()), true);
+    wdTimeouts = watchdogThread->drainTimeouts();
+    EXPECT(wdTimeouts.size(), 1U);
+    if (wdTimeouts.size() == 1U) {
+        EXPECT(wdTimeouts.at(0).queueKey, 200U);
+        EXPECT(wdTimeouts.at(0).commitID, WD_SECOND);
+        EXPECT(wdTimeouts.at(0).ownerID, 21U);
+    }
+    EXPECT(watchdogThread->blockedQueuesCount(), 0U);
+
+    // Normal release before timeout produces no watchdog event
+    const auto WD_NORMAL = enqueue(*watchdogThread, makeRequest(22, 201, 2002));
+    EXPECT(watchdogSubmitterPtr->waitForSubmissions(3), true);
+    EXPECT(watchdogThread->releaseQueue(201, WD_NORMAL), true);
+    EXPECT(waitForResults(watchdogThread->completionFD()), true);
+    wdResults = watchdogThread->drainResults();
+    EXPECT(wdResults.size(), 1U);
+    std::this_thread::sleep_for(60ms);
+    EXPECT(watchdogThread->drainTimeouts().empty(), true);
+    watchdogThread->stopAndDrain();
 
     return ret;
 }

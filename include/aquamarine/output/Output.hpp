@@ -54,6 +54,11 @@ namespace Aquamarine {
 
     class COutputState {
       public:
+        COutputState() = default;
+        ~COutputState();
+        COutputState(const COutputState&)            = delete;
+        COutputState& operator=(const COutputState&) = delete;
+
         enum eOutputStateProperties : uint32_t {
             AQ_OUTPUT_STATE_DAMAGE             = (1 << 0),
             AQ_OUTPUT_STATE_ENABLED            = (1 << 1),
@@ -135,9 +140,10 @@ namespace Aquamarine {
         void                  setCustomMode(Hyprutils::Memory::CSharedPointer<SOutputMode> mode);
         void                  setFormat(uint32_t drmFormat);
         void                  setBuffer(Hyprutils::Memory::CSharedPointer<IBuffer> buffer);
-        void                  setExplicitInFence(int32_t fenceFD); // -1 removes
-        void                  enableExplicitOutFenceForNextCommit();
-        void                  resetExplicitFences();
+        void                           setExplicitInFence(int32_t fenceFD); // -1 removes
+        void                           enableExplicitOutFenceForNextCommit();
+        Hyprutils::OS::CFileDescriptor takeExplicitOutFence();
+        void                           resetExplicitFences();
         void                  setCTM(const Hyprutils::Math::Mat3x3& ctm);
         void                  setWideColorGamut(bool wcg);
         void                  setHDRMetadata(const hdr_output_metadata& metadata);
@@ -151,6 +157,7 @@ namespace Aquamarine {
         uint64_t                 nextGeneration      = 0;
 
         void                     markCommitted(uint32_t properties);
+        void                     setExplicitOutFence(int32_t fenceFD);
 
         friend class IOutput;
         friend class CWaylandOutput;
@@ -158,6 +165,7 @@ namespace Aquamarine {
         friend class CDRMBackend;
         friend class CHeadlessOutput;
         friend struct SDRMConnector;
+        friend class CDRMSafetyTestHelper;
     };
 
     class IOutput {

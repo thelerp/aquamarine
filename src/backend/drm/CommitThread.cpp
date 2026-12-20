@@ -39,11 +39,11 @@ Aquamarine::CDRMCommitThread::SResult::SResult(SResult&&)                       
 Aquamarine::CDRMCommitThread::SResult& Aquamarine::CDRMCommitThread::SResult::operator=(SResult&&) = default;
 Aquamarine::CDRMCommitThread::SResult::~SResult()                                                  = default;
 
-CUniquePointer<CDRMCommitThread> Aquamarine::CDRMCommitThread::create(CUniquePointer<IDRMCommitSubmitter> submitter) {
+CUniquePointer<CDRMCommitThread> Aquamarine::CDRMCommitThread::create(CUniquePointer<IDRMCommitSubmitter> submitter, std::chrono::milliseconds pageflipTimeout) {
     if (!submitter)
         return nullptr;
 
-    auto thread = CUniquePointer<CDRMCommitThread>{new CDRMCommitThread(std::move(submitter))};
+    auto thread = CUniquePointer<CDRMCommitThread>{new CDRMCommitThread(std::move(submitter), pageflipTimeout)};
     if (!thread->m_completionFD.isValid())
         return nullptr;
 
@@ -51,8 +51,8 @@ CUniquePointer<CDRMCommitThread> Aquamarine::CDRMCommitThread::create(CUniquePoi
     return thread;
 }
 
-Aquamarine::CDRMCommitThread::CDRMCommitThread(CUniquePointer<IDRMCommitSubmitter> submitter) :
-    m_submitter(std::move(submitter)), m_completionFD(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
+Aquamarine::CDRMCommitThread::CDRMCommitThread(CUniquePointer<IDRMCommitSubmitter> submitter, std::chrono::milliseconds pageflipTimeout) :
+    m_submitter(std::move(submitter)), m_pageflipTimeout(pageflipTimeout), m_completionFD(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
     ;
 }
 
@@ -95,7 +95,7 @@ size_t Aquamarine::CDRMCommitThread::cancelOwner(uint64_t ownerID) {
     std::vector<CUniquePointer<SDRMCommitThreadRequest>> requests;
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
-        m_cancelledOwners.emplace(ownerID);
+        ++m_cancelledOwners[ownerID];
     }
 
     requests = takeOwnerRequests(ownerID);
@@ -124,6 +124,10 @@ size_t Aquamarine::CDRMCommitThread::cancelOwner(uint64_t ownerID) {
         std::erase_if(m_blockedQueues, [ownerID](const auto& entry) { return entry.second.ownerID == ownerID; });
         for (const auto QUEUE : cancelledQueues)
             m_cancellingQueues.erase(QUEUE);
+        if (const auto IT = m_cancelledOwners.find(ownerID); IT != m_cancelledOwners.end()) {
+            if (--IT->second == 0)
+                m_cancelledOwners.erase(IT);
+        }
     }
 
     m_queueCondition.notify_one();
@@ -227,22 +231,24 @@ std::vector<CDRMCommitThread::SResult> Aquamarine::CDRMCommitThread::drainResult
     std::vector<SResult> results;
     {
         std::lock_guard<std::mutex> lock(m_resultMutex);
-
-        uint64_t                    signals = 0;
-        while (true) {
-            const auto READ = read(m_completionFD.get(), &signals, sizeof(signals));
-            if (READ == sizeof(signals))
-                continue;
-            if (READ < 0 && errno == EINTR)
-                continue;
-            break;
-        }
-
         results = std::move(m_results);
         m_results.clear();
+        drainCompletionFDLocked();
     }
 
     return results;
+}
+
+std::vector<CDRMCommitThread::STimeoutEvent> Aquamarine::CDRMCommitThread::drainTimeouts() {
+    std::vector<STimeoutEvent> timeouts;
+    {
+        std::lock_guard<std::mutex> lock(m_resultMutex);
+        timeouts = std::move(m_timeouts);
+        m_timeouts.clear();
+        drainCompletionFDLocked();
+    }
+
+    return timeouts;
 }
 
 bool Aquamarine::CDRMCommitThread::accepting() const {
@@ -258,6 +264,16 @@ size_t Aquamarine::CDRMCommitThread::queued() const {
 bool Aquamarine::CDRMCommitThread::submitting() const {
     std::lock_guard<std::mutex> lock(m_queueMutex);
     return m_activeRequest.has_value();
+}
+
+size_t Aquamarine::CDRMCommitThread::cancelledOwnersCount() const {
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+    return m_cancelledOwners.size();
+}
+
+size_t Aquamarine::CDRMCommitThread::blockedQueuesCount() const {
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+    return m_blockedQueues.size();
 }
 
 namespace {
@@ -340,10 +356,12 @@ void Aquamarine::CDRMCommitThread::run() {
         {
             std::lock_guard<std::mutex> lock(m_queueMutex);
             const auto&                 REQUEST = *m_activeRequest;
-            if (!SUBMIT_RESULT.submitted) {
-                const auto BLOCKER = m_blockedQueues.find(REQUEST.queueKey);
-                if (BLOCKER != m_blockedQueues.end() && BLOCKER->second.commitID == REQUEST.commitID)
+            const auto                  BLOCKER = m_blockedQueues.find(REQUEST.queueKey);
+            if (BLOCKER != m_blockedQueues.end() && BLOCKER->second.commitID == REQUEST.commitID) {
+                if (!SUBMIT_RESULT.submitted)
                     m_blockedQueues.erase(BLOCKER);
+                else if (m_pageflipTimeout.count() > 0)
+                    BLOCKER->second.deadline = COMPLETED_AT + m_pageflipTimeout;
             }
 
             m_activeRequest.reset();
@@ -359,12 +377,38 @@ CUniquePointer<SDRMCommitThreadRequest> Aquamarine::CDRMCommitThread::takeNextRe
             return nullptr;
 
         const auto                                           NOW = std::chrono::steady_clock::now();
+        std::optional<std::chrono::steady_clock::time_point> earliestWake;
+
+        std::vector<STimeoutEvent>                           expired;
+        for (auto it = m_blockedQueues.begin(); it != m_blockedQueues.end();) {
+            if (it->second.deadline <= NOW) {
+                expired.emplace_back(STimeoutEvent{
+                    .queueKey = it->first,
+                    .commitID = it->second.commitID,
+                    .ownerID  = it->second.ownerID,
+                });
+                it = m_blockedQueues.erase(it);
+                continue;
+            }
+
+            if (it->second.deadline < std::chrono::steady_clock::time_point::max()) {
+                if (!earliestWake || it->second.deadline < *earliestWake)
+                    earliestWake = it->second.deadline;
+            }
+            ++it;
+        }
+
+        if (!expired.empty()) {
+            lock.unlock();
+            appendTimeouts(std::move(expired));
+            lock.lock();
+            continue;
+        }
 
         std::unordered_set<uint64_t>                         seenQueues;
         std::optional<size_t>                                candidate;
         std::chrono::steady_clock::time_point                candidateDeadline = std::chrono::steady_clock::time_point::max();
         uint64_t                                             candidateSequence = std::numeric_limits<uint64_t>::max();
-        std::optional<std::chrono::steady_clock::time_point> earliestWake;
 
         for (size_t i = 0; i < m_queue.size(); ++i) {
             const auto& QUEUED = m_queue.at(i);
@@ -418,6 +462,28 @@ void Aquamarine::CDRMCommitThread::appendResult(SResult&& result) {
     std::lock_guard<std::mutex> lock(m_resultMutex);
     m_results.emplace_back(std::move(result));
     signalResults();
+}
+
+void Aquamarine::CDRMCommitThread::appendTimeouts(std::vector<STimeoutEvent>&& timeouts) {
+    std::lock_guard<std::mutex> lock(m_resultMutex);
+    for (auto& timeout : timeouts)
+        m_timeouts.emplace_back(timeout);
+    signalResults();
+}
+
+void Aquamarine::CDRMCommitThread::drainCompletionFDLocked() {
+    if (!m_results.empty() || !m_timeouts.empty())
+        return;
+
+    uint64_t signals = 0;
+    while (true) {
+        const auto READ = read(m_completionFD.get(), &signals, sizeof(signals));
+        if (READ == sizeof(signals))
+            continue;
+        if (READ < 0 && errno == EINTR)
+            continue;
+        break;
+    }
 }
 
 void Aquamarine::CDRMCommitThread::signalResults() {

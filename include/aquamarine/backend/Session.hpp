@@ -57,7 +57,10 @@ namespace Aquamarine {
         int renderNodeFd = -1;
 
       private:
+        CSessionDevice() = default;
         Hyprutils::Memory::CWeakPointer<CSession> session;
+
+        friend class CDRMSafetyTestHelper;
     };
 
     class CLibinputKeyboard : public IKeyboard {

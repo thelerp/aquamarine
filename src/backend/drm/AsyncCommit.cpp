@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <thread>
+#include <unistd.h>
 
 using namespace Aquamarine;
 using namespace Hyprutils::Memory;
@@ -34,6 +35,10 @@ Aquamarine::CDRMAsyncCommitData::CDRMAsyncCommitData(COutputState::CSnapshot&& s
 }
 
 Aquamarine::CDRMAsyncCommitData::~CDRMAsyncCommitData() {
+    if (commitData.outputState.explicitOutFence >= 0) {
+        close(commitData.outputState.explicitOutFence);
+        commitData.outputState.explicitOutFence = -1;
+    }
     rollbackMgpu();
     releasePins();
 }
@@ -70,16 +75,26 @@ void Aquamarine::CDRMAsyncCommitData::rollbackMgpu() {
     mgpuAcquired = false;
 }
 
-IDRMCommitSubmitter::SResult Aquamarine::CDRMAsyncCommitData::submit(int drmFD, uint64_t commitID) const noexcept {
-    if (!request || !commitID || !flipID)
-        return {.submitted = false, .error = EINVAL};
+bool Aquamarine::CDRMAsyncCommitData::patchLateCursor() const noexcept {
+    if (!request)
+        return false;
 
     if (lateCursor && cursorMailbox && cursorPlaneID && cursorXProp && cursorYProp) {
         const auto POSITION = cursorMailbox->load() - cursorHotspot;
         if (!request->addRaw(cursorPlaneID, cursorXProp, sc<uint64_t>(sc<int64_t>(POSITION.x))) ||
             !request->addRaw(cursorPlaneID, cursorYProp, sc<uint64_t>(sc<int64_t>(POSITION.y))))
-            return {.submitted = false, .error = EINVAL};
+            return false;
     }
+
+    return true;
+}
+
+IDRMCommitSubmitter::SResult Aquamarine::CDRMAsyncCommitData::submit(int drmFD, uint64_t commitID) const noexcept {
+    if (!request || !commitID || !flipID)
+        return {.submitted = false, .error = EINVAL};
+
+    if (!patchLateCursor())
+        return {.submitted = false, .error = EINVAL};
 
     const auto RESULT = request->submitAsync(drmFD, flags, flipID);
     return {.submitted = RESULT.submitted, .error = RESULT.error};

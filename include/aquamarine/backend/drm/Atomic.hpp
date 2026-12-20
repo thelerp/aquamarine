@@ -47,11 +47,15 @@ namespace Aquamarine {
         void         planePropsPos(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Math::Vector2D pos);
 
         void         rollback(SDRMConnectorCommitData& data);
+        void         cleanupTest(SDRMConnectorCommitData& data);
         void         apply(SDRMConnectorCommitData& data);
+        int          propertyCount() const noexcept;
 
         bool         failed = false;
 
       private:
+        void         planePropsImpl(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc,
+                                    Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange, bool emitPos);
         void                                             destroyBlob(uint32_t id);
         void                                             commitBlob(uint32_t* current, uint32_t next);
         void                                             rollbackBlob(uint32_t* current, uint32_t next);

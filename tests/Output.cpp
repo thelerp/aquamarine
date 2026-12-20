@@ -141,6 +141,8 @@ int main() {
         close(pipeFDs[0]);
         close(pipeFDs[1]);
         EXPECT(fcntl(FENCE_SNAPSHOT.state().explicitInFence, F_GETFD) >= 0, true);
+        EXPECT(FENCE_SNAPSHOT.state().explicitOutFence, -1);
+        EXPECT(fenceState.takeExplicitOutFence().isValid(), false);
     }
 
     output.state->setEnabled(true);
