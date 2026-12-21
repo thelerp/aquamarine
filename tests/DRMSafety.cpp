@@ -1,4 +1,6 @@
 #include "AsyncCommit.hpp"
+#include "Props.hpp"
+#include "SyncDeadline.hpp"
 #include "shared.hpp"
 #include <aquamarine/backend/Backend.hpp>
 #include <aquamarine/backend/DRM.hpp>
@@ -6,7 +8,9 @@
 #include <aquamarine/output/Output.hpp>
 
 #include <cerrno>
+#include <drm_fourcc.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 
 using namespace Aquamarine;
@@ -41,6 +45,65 @@ namespace {
         }
     };
 
+    class CTestFormatBuffer : public IBuffer {
+      public:
+        CTestFormatBuffer(Hyprutils::Math::Vector2D size_, uint32_t drmFormat_) : m_format(drmFormat_) {
+            size = size_;
+        }
+
+        virtual eBufferCapability caps() {
+            return BUFFER_CAPABILITY_NONE;
+        }
+
+        virtual eBufferType type() {
+            return BUFFER_TYPE_DMABUF;
+        }
+
+        virtual void update(const Hyprutils::Math::CRegion& damage) {
+            ;
+        }
+
+        virtual bool isSynchronous() {
+            return true;
+        }
+
+        virtual bool good() {
+            return true;
+        }
+
+        virtual SDMABUFAttrs dmabuf() {
+            SDMABUFAttrs attrs;
+            attrs.success = true;
+            attrs.size    = size;
+            attrs.format  = m_format;
+            attrs.planes  = 1;
+            attrs.fds[0]  = -1;
+            return attrs;
+        }
+
+      private:
+        uint32_t m_format = DRM_FORMAT_INVALID;
+    };
+
+    class CMockCommitSubmitter : public IDRMCommitSubmitter {
+      public:
+        explicit CMockCommitSubmitter(SResult nextResult_) : m_nextResult(nextResult_) {
+            ;
+        }
+
+        virtual SResult submit(uint64_t commitID, const IDRMCommitThreadData& data) noexcept override {
+            (void)commitID;
+            if (const auto* asyncData = dynamic_cast<const CDRMAsyncCommitData*>(&data))
+                m_lastFlags.store(asyncData->flags, std::memory_order_release);
+            m_submissions.fetch_add(1, std::memory_order_acq_rel);
+            return m_nextResult;
+        }
+
+        std::atomic<uint32_t> m_lastFlags{0};
+        std::atomic<size_t>   m_submissions{0};
+        SResult               m_nextResult;
+    };
+
     bool isFDClosed(int fd) {
         errno = 0;
         return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
@@ -58,6 +121,9 @@ namespace Aquamarine {
             ret |= testCleanupTestPreservesLiveState();
             ret |= testGpuRemoveNoUAF();
             ret |= testDispatchEventsTerminalVsTransient();
+            ret |= testCursorOnlyCommitAndAsyncGate();
+            ret |= testModeVBlankDurationAndSyncDeadline();
+            ret |= testYUVColorEncodingAndPlaneEmission();
             return ret;
         }
 
@@ -434,6 +500,269 @@ namespace Aquamarine {
 
             backend->dispatchIdle();
             EXPECT(pollFDsChangedCount, 2);
+
+            return ret;
+        }
+
+        static int testCursorOnlyCommitAndAsyncGate() {
+            int ret = 0;
+
+            // Cursor-only bitmask classification
+            EXPECT(isDRMCursorOnlyCommit(0), false);
+            EXPECT(isDRMCursorOnlyCommit(COutputState::AQ_OUTPUT_STATE_CURSOR_POS), true);
+            EXPECT(isDRMCursorOnlyCommit(COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE), true);
+            EXPECT(isDRMCursorOnlyCommit(COutputState::AQ_OUTPUT_STATE_CURSOR_POS | COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE), true);
+            EXPECT(isDRMCursorOnlyCommit(COutputState::AQ_OUTPUT_STATE_BUFFER), false);
+            EXPECT(isDRMCursorOnlyCommit(COutputState::AQ_OUTPUT_STATE_BUFFER | COutputState::AQ_OUTPUT_STATE_CURSOR_POS), false);
+            EXPECT(isDRMCursorOnlyCommit(COutputState::AQ_OUTPUT_STATE_CURSOR_POS | COutputState::AQ_OUTPUT_STATE_MODE), false);
+            EXPECT(isDRMCursorOnlyCommit(COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE | COutputState::AQ_OUTPUT_STATE_ENABLED), false);
+
+            // Cursor-only prepareAsync emits only cursor plane props and NONBLOCK without PAGE_FLIP_EVENT
+            auto backend = makeNullBackend();
+            EXPECT(!!backend, true);
+
+            auto dev    = makeMockDevice(-1);
+            auto drm    = makeMockDRMBackend(backend, dev);
+            drm->atomic = true;
+            auto atomic = makeShared<CDRMAtomicImpl>(drm);
+            drm->impl   = atomic;
+
+            auto connector                        = makeShared<SDRMConnector>();
+            connector->self                       = connector;
+            connector->backend                    = drm;
+            connector->id                         = 10;
+            connector->status                     = DRM_MODE_CONNECTED;
+            connector->atomic.propsCached         = true;
+            connector->atomic.crtcID              = 40;
+            connector->crtc                       = makeShared<SDRMCRTC>();
+            connector->crtc->id                   = 40;
+            connector->crtc->backend              = drm;
+            connector->crtc->props.values.active  = 110;
+            connector->crtc->props.values.vrr_enabled = 111;
+            connector->crtc->primary              = makeShared<SDRMPlane>();
+            connector->crtc->primary->id          = 50;
+            connector->crtc->primary->backend     = drm;
+            connector->crtc->primary->props.values.fb_id = 120;
+            connector->crtc->cursor               = makeShared<SDRMPlane>();
+            connector->crtc->cursor->id           = 55;
+            connector->crtc->cursor->backend      = drm;
+            connector->crtc->cursor->props.values.crtc_x = 101;
+            connector->crtc->cursor->props.values.crtc_y = 102;
+            drm->crtcs.emplace_back(connector->crtc);
+
+            auto mainBuf                    = makeShared<CTestFormatBuffer>(Hyprutils::Math::Vector2D{1920, 1080}, DRM_FORMAT_XRGB8888);
+            auto mainFB                     = makeMockFB(70, mainBuf);
+            connector->crtc->primary->front = mainFB;
+
+            SDRMConnectorCommitData data;
+            data.enabled        = true;
+            data.mainFB         = mainFB;
+            data.cursorVisible  = true;
+            data.cursorPos      = {320, 240};
+            data.cursorHotspot  = {0, 0};
+            data.committed      = COutputState::AQ_OUTPUT_STATE_CURSOR_POS;
+            data.modeset        = false;
+            data.blocking       = false;
+            data.flags          = 0;
+
+            uint32_t atomicFlags = 0;
+            auto     atomicReq   = atomic->prepareAsync(connector, data, atomicFlags);
+            EXPECT(!!atomicReq, true);
+            EXPECT(atomicReq->failed, false);
+            EXPECT((atomicFlags & DRM_MODE_ATOMIC_NONBLOCK) != 0, true);
+            EXPECT((atomicFlags & DRM_MODE_PAGE_FLIP_EVENT) == 0, true);
+            EXPECT((atomicFlags & DRM_MODE_PAGE_FLIP_ASYNC) == 0, true);
+            // Only crtc_x and crtc_y on cursor plane (no primary plane fb_id or connector props)
+            EXPECT(atomicReq->propertyCount(), 2);
+
+            // Submit via CDRMCommitThread with a mock EBUSY submitter and blocksQueue=false
+            auto mockSub    = makeUnique<CMockCommitSubmitter>(IDRMCommitSubmitter::SResult{.submitted = false, .error = EBUSY});
+            auto mockSubPtr = mockSub.get();
+            auto thread     = CDRMCommitThread::create(std::move(mockSub));
+            EXPECT(!!thread, true);
+
+            COutputState state;
+            auto         asyncData = makeUnique<CDRMAsyncCommitData>(state.snapshot());
+            asyncData->connector   = connector;
+            asyncData->request     = std::move(atomicReq);
+            asyncData->flags       = atomicFlags;
+            asyncData->flipID      = 0;
+
+            auto req         = makeUnique<SDRMCommitThreadRequest>();
+            req->ownerID     = 1;
+            req->queueKey    = connector->crtc->id;
+            req->blocksQueue = false;
+            req->data        = std::move(asyncData);
+
+            const auto COMMIT_ID = thread->enqueue(std::move(req));
+            EXPECT(COMMIT_ID.has_value(), true);
+
+            pollfd pfd{.fd = thread->completionFD(), .events = POLLIN};
+            EXPECT(poll(&pfd, 1, 2000), 1);
+            auto results = thread->drainResults();
+            EXPECT(results.size(), 1U);
+            EXPECT(results.at(0).status, CDRMCommitThread::AQ_DRM_COMMIT_THREAD_FAILED);
+            EXPECT(results.at(0).error, EBUSY);
+            EXPECT(mockSubPtr->m_submissions.load(), 1U);
+            EXPECT((mockSubPtr->m_lastFlags.load() & DRM_MODE_ATOMIC_NONBLOCK) != 0, true);
+            EXPECT((mockSubPtr->m_lastFlags.load() & DRM_MODE_PAGE_FLIP_EVENT) == 0, true);
+            EXPECT(connector->sched.frameInFlight(), false);
+            EXPECT(thread->blockedQueuesCount(), 0U);
+
+            // flipID==0 with PAGE_FLIP_EVENT must be rejected cleanly by CDRMAsyncCommitData::submit
+            {
+                COutputState flipState;
+                auto         flipData = makeUnique<CDRMAsyncCommitData>(flipState.snapshot());
+                flipData->request     = makeUnique<CDRMAtomicRequest>(drm);
+                flipData->flags       = DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
+                flipData->flipID      = 0;
+                const auto res        = flipData->submit(0, 1);
+                EXPECT(res.submitted, false);
+                EXPECT(res.error, EINVAL);
+            }
+
+            thread->stopAndDrain();
+            return ret;
+        }
+
+        static int testModeVBlankDurationAndSyncDeadline() {
+            int ret = 0;
+
+            const auto BASE = std::chrono::steady_clock::time_point{std::chrono::seconds{1000}};
+
+            // 1920x1080@60Hz: (1125 - 1080) * 2200 * 1000 / 148500 = 666us
+            drmModeModeInfo mode1080p60{};
+            mode1080p60.clock    = 148500;
+            mode1080p60.hdisplay = 1920;
+            mode1080p60.htotal   = 2200;
+            mode1080p60.vdisplay = 1080;
+            mode1080p60.vtotal   = 1125;
+            EXPECT(DRMUtil::modeVBlankDuration(mode1080p60).count(), 666LL);
+            EXPECT(std::chrono::duration_cast<std::chrono::microseconds>(BASE - DRMUtil::syncDeadlineForTarget(BASE, mode1080p60)).count(), 1666LL);
+
+            // 2560x1440@165Hz: (1481 - 1440) * 2720 * 1000 / 664700 = 167us
+            drmModeModeInfo mode1440p165{};
+            mode1440p165.clock    = 664700;
+            mode1440p165.hdisplay = 2560;
+            mode1440p165.htotal   = 2720;
+            mode1440p165.vdisplay = 1440;
+            mode1440p165.vtotal   = 1481;
+            EXPECT(DRMUtil::modeVBlankDuration(mode1440p165).count(), 167LL);
+            EXPECT(std::chrono::duration_cast<std::chrono::microseconds>(BASE - DRMUtil::syncDeadlineForTarget(BASE, mode1440p165)).count(), 1167LL);
+
+            // Clamp low to 100us
+            drmModeModeInfo tinyVblank{};
+            tinyVblank.clock    = 1000000;
+            tinyVblank.htotal   = 1000;
+            tinyVblank.vdisplay = 1000;
+            tinyVblank.vtotal   = 1010;
+            EXPECT(DRMUtil::modeVBlankDuration(tinyVblank).count(), DRMUtil::MIN_VBLANK_DURATION.count());
+            EXPECT(std::chrono::duration_cast<std::chrono::microseconds>(BASE - DRMUtil::syncDeadlineForTarget(BASE, tinyVblank)).count(), 1100LL);
+
+            // Clamp high to 5000us
+            drmModeModeInfo hugeVblank{};
+            hugeVblank.clock    = 10000;
+            hugeVblank.htotal   = 1000;
+            hugeVblank.vdisplay = 1000;
+            hugeVblank.vtotal   = 1100;
+            EXPECT(DRMUtil::modeVBlankDuration(hugeVblank).count(), DRMUtil::MAX_VBLANK_DURATION.count());
+            EXPECT(std::chrono::duration_cast<std::chrono::microseconds>(BASE - DRMUtil::syncDeadlineForTarget(BASE, hugeVblank)).count(), 6000LL);
+
+            // Fallback to 1000us on invalid mode timing
+            drmModeModeInfo invalidMode{};
+            EXPECT(DRMUtil::modeVBlankDuration(invalidMode).count(), DRMUtil::DEFAULT_VBLANK_DURATION.count());
+            EXPECT(std::chrono::duration_cast<std::chrono::microseconds>(BASE - DRMUtil::syncDeadlineForTarget(BASE, invalidMode)).count(), 2000LL);
+
+            return ret;
+        }
+
+        static int testYUVColorEncodingAndPlaneEmission() {
+            int ret = 0;
+
+            EXPECT(isDRMFormatYUV(DRM_FORMAT_NV12), true);
+            EXPECT(isDRMFormatYUV(DRM_FORMAT_NV21), true);
+            EXPECT(isDRMFormatYUV(DRM_FORMAT_YUYV), true);
+            EXPECT(isDRMFormatYUV(DRM_FORMAT_YUV420), true);
+            EXPECT(isDRMFormatYUV(DRM_FORMAT_P010), true);
+            EXPECT(isDRMFormatYUV(DRM_FORMAT_P016), true);
+            EXPECT(isDRMFormatYUV(DRM_FORMAT_XRGB8888), false);
+            EXPECT(isDRMFormatYUV(DRM_FORMAT_ARGB8888), false);
+            EXPECT(isDRMFormatYUV(DRM_FORMAT_XRGB2101010), false);
+
+            EXPECT(isDRMFormatHighBitDepthYUV(DRM_FORMAT_P010), true);
+            EXPECT(isDRMFormatHighBitDepthYUV(DRM_FORMAT_P016), true);
+            EXPECT(isDRMFormatHighBitDepthYUV(DRM_FORMAT_NV12), false);
+
+            SDRMPlaneExtProps ext;
+            ext.colorEncodingProp = 301;
+            ext.bt601             = 0;
+            ext.bt709             = 1;
+            ext.bt2020            = 2;
+
+            // HD 8-bit YUV defaults to BT.709
+            EXPECT(selectDRMPlaneColorEncoding(DRM_FORMAT_NV12, 1920, 1080, false, ext).value_or(99), 1U);
+            EXPECT(selectDRMPlaneColorEncoding(DRM_FORMAT_YUYV, 1280, 720, false, ext).value_or(99), 1U);
+            // SD 8-bit YUV selects BT.601 (enum value 0 must be preserved)
+            EXPECT(selectDRMPlaneColorEncoding(DRM_FORMAT_NV12, 640, 480, false, ext).has_value(), true);
+            EXPECT(selectDRMPlaneColorEncoding(DRM_FORMAT_NV12, 640, 480, false, ext).value_or(99), 0U);
+            // 10-bit P010 and WCG prefer BT.2020
+            EXPECT(selectDRMPlaneColorEncoding(DRM_FORMAT_P010, 3840, 2160, false, ext).value_or(99), 2U);
+            EXPECT(selectDRMPlaneColorEncoding(DRM_FORMAT_NV12, 1920, 1080, true, ext).value_or(99), 2U);
+            // RGB never sets COLOR_ENCODING
+            EXPECT(selectDRMPlaneColorEncoding(DRM_FORMAT_XRGB8888, 1920, 1080, false, ext).has_value(), false);
+
+            // Fallback when BT.2020 is unavailable on hardware
+            SDRMPlaneExtProps noBt2020 = ext;
+            noBt2020.bt2020.reset();
+            EXPECT(selectDRMPlaneColorEncoding(DRM_FORMAT_P010, 3840, 2160, false, noBt2020).value_or(99), 1U);
+
+            // Verify CDRMAtomicRequest::planeProps emits COLOR_RANGE + COLOR_ENCODING on YUV and skips on RGB
+            auto backend = makeNullBackend();
+            auto dev     = makeMockDevice(-1);
+            auto drm     = makeMockDRMBackend(backend, dev);
+
+            auto plane                         = makeShared<SDRMPlane>();
+            plane->id                          = 60;
+            plane->props.values.src_x          = 201;
+            plane->props.values.src_y          = 202;
+            plane->props.values.src_w          = 203;
+            plane->props.values.src_h          = 204;
+            plane->props.values.crtc_w         = 205;
+            plane->props.values.crtc_h         = 206;
+            plane->props.values.fb_id          = 207;
+            plane->props.values.crtc_id        = 208;
+            plane->props.values.crtc_x         = 209;
+            plane->props.values.crtc_y         = 210;
+            plane->props.values.color_range    = 211;
+            plane->colorRange.values.Limited_YCbCr = 0;
+            plane->colorRange.values.Full_YCbCr    = 1;
+            setDRMPlaneExt(plane.get(), ext);
+
+            auto rgbBuf = makeShared<CTestFormatBuffer>(Hyprutils::Math::Vector2D{1920, 1080}, DRM_FORMAT_XRGB8888);
+            auto nv12Buf = makeShared<CTestFormatBuffer>(Hyprutils::Math::Vector2D{1920, 1080}, DRM_FORMAT_NV12);
+            auto p010Buf = makeShared<CTestFormatBuffer>(Hyprutils::Math::Vector2D{3840, 2160}, DRM_FORMAT_P010);
+
+            auto rgbFB  = makeMockFB(80, rgbBuf);
+            auto nv12FB = makeMockFB(81, nv12Buf);
+            auto p010FB = makeMockFB(82, p010Buf);
+
+            CDRMAtomicRequest rgbReq(drm);
+            rgbReq.planeProps(plane, rgbFB, 40, {}, AQ_OUTPUT_COLOR_RANGE_AUTO);
+            EXPECT(rgbReq.failed, false);
+            EXPECT(rgbReq.propertyCount(), 10);
+
+            CDRMAtomicRequest nv12Req(drm);
+            nv12Req.planeProps(plane, nv12FB, 40, {}, AQ_OUTPUT_COLOR_RANGE_AUTO);
+            EXPECT(nv12Req.failed, false);
+            EXPECT(nv12Req.propertyCount(), 12);
+
+            CDRMAtomicRequest p010Req(drm);
+            p010Req.planeProps(plane, p010FB, 40, {}, AQ_OUTPUT_COLOR_RANGE_AUTO);
+            EXPECT(p010Req.failed, false);
+            EXPECT(p010Req.propertyCount(), 12);
+
+            eraseDRMPlaneExt(plane.get());
+            EXPECT(getDRMPlaneExt(plane.get()).has_value(), false);
 
             return ret;
         }

@@ -90,13 +90,14 @@ bool Aquamarine::CDRMAsyncCommitData::patchLateCursor() const noexcept {
 }
 
 IDRMCommitSubmitter::SResult Aquamarine::CDRMAsyncCommitData::submit(int drmFD, uint64_t commitID) const noexcept {
-    if (!request || !commitID || !flipID)
+    const bool wantsFlipEvent = (flags & DRM_MODE_PAGE_FLIP_EVENT) != 0;
+    if (!request || !commitID || (wantsFlipEvent && !flipID))
         return {.submitted = false, .error = EINVAL};
 
     if (!patchLateCursor())
         return {.submitted = false, .error = EINVAL};
 
-    const auto RESULT = request->submitAsync(drmFD, flags, flipID);
+    const auto RESULT = request->submitAsync(drmFD, flags, wantsFlipEvent ? flipID : 0);
     return {.submitted = RESULT.submitted, .error = RESULT.error};
 }
 

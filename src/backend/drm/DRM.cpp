@@ -41,6 +41,7 @@ extern "C" {
 #include "Renderer.hpp"
 #include "OutputTiming.hpp"
 #include "AsyncCommit.hpp"
+#include "SyncDeadline.hpp"
 
 #include <hyprutils/utils/ScopeGuard.hpp>
 using Hyprutils::Utils::CScopeGuard;
@@ -442,6 +443,10 @@ Aquamarine::CDRMBackend::~CDRMBackend() {
 
     connectors.clear();
 
+    for (auto const& plane : planes)
+        eraseDRMPlaneExt(plane.get());
+    planes.clear();
+
     if (rendererState.allocator)
         rendererState.allocator->destroyBuffers();
 
@@ -474,6 +479,8 @@ void Aquamarine::CDRMBackend::stopCommitThread() {
             DATA->request->apply(DATA->commitData);
             if (DATA->connector && DATA->output && DATA->connector->output == DATA->output) {
                 DATA->connector->applyCommit(DATA->commitData);
+                if (!(DATA->flags & DRM_MODE_PAGE_FLIP_EVENT))
+                    DATA->connector->onPresent(DATA->commitData.primaryFBChanged, DATA->commitData.cursorFBChanged, &DATA->commitData.retiredFBs);
                 for (const auto& fb : DATA->commitData.retiredFBs)
                     DATA->connector->releaseFBBuffer(fb);
             }
@@ -485,7 +492,7 @@ void Aquamarine::CDRMBackend::stopCommitThread() {
         if (!SUBMITTED && DATA->output && DATA->snapshot)
             DATA->output->state->rearm(*DATA->snapshot);
         if (DATA->output && DATA->output->pendingAsyncCommit == result.request->id) {
-            if (!SUBMITTED)
+            if (!SUBMITTED || !(DATA->flags & DRM_MODE_PAGE_FLIP_EVENT))
                 DATA->output->pendingAsyncCommit = 0;
             DATA->output->events.commitResult.emit(IOutput::SCommitResult{
                 .id           = result.request->id,
@@ -579,6 +586,8 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
                 if (data->commitData.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_OUT_FENCE)
                     OUTPUT->state->setExplicitOutFence(std::exchange(data->commitData.outputState.explicitOutFence, -1));
                 CONNECTOR->applyCommit(data->commitData);
+                if (!(data->flags & DRM_MODE_PAGE_FLIP_EVENT))
+                    CONNECTOR->onPresent(data->commitData.primaryFBChanged, data->commitData.cursorFBChanged, &data->commitData.retiredFBs);
                 for (const auto& fb : data->commitData.retiredFBs)
                     CONNECTOR->releaseFBBuffer(fb);
             }
@@ -615,7 +624,7 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
                 if (CRTC->pendingFlip.commitID == result.request->id)
                     CRTC->disarmPageFlip();
             }
-            if (CONNECTOR)
+            if (CONNECTOR && (data->flags & DRM_MODE_PAGE_FLIP_EVENT))
                 CONNECTOR->sched.onFrameComplete();
             OUTPUT->events.commitResult.emit(commitResult);
             OUTPUT->scheduleFrame(IOutput::AQ_SCHEDULE_NEEDS_FRAME);
@@ -888,6 +897,8 @@ bool Aquamarine::CDRMBackend::initResources() {
     CScopeGuard rollbackGuard([&] {
         if (!success) {
             crtcs.clear();
+            for (const auto& p : planes)
+                eraseDRMPlaneExt(p.get());
             planes.clear();
         }
     });
@@ -1870,6 +1881,39 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
     if (props.values.color_range)
         getDRMPlaneColorRange(backend->gpu->fd, props.values.color_range, &colorRange);
 
+    SDRMPlaneExtProps extProps;
+    if (getDRMPlaneExtProps(backend->gpu->fd, id, &extProps)) {
+        if (extProps.colorEncodingProp)
+            getDRMPlaneColorEncoding(backend->gpu->fd, extProps.colorEncodingProp, &extProps);
+
+        if (extProps.inFormatsAsyncProp && backend->drmProps.supportsAddFb2Modifiers) {
+            uint64_t asyncBlobID = 0;
+            if (getDRMProp(backend->gpu->fd, id, extProps.inFormatsAsyncProp, &asyncBlobID) && asyncBlobID) {
+                if (auto blob = drmModeGetPropertyBlob(backend->gpu->fd, asyncBlobID); blob) {
+                    drmModeFormatModifierIterator iter = {0};
+                    while (drmModeFormatModifierBlobIterNext(blob, &iter)) {
+                        auto it = std::ranges::find_if(extProps.asyncFormats, [iter](const auto& e) { return e.drmFormat == iter.fmt; });
+                        if (it == extProps.asyncFormats.end())
+                            extProps.asyncFormats.emplace_back(SDRMFormat{.drmFormat = iter.fmt, .modifiers = {iter.mod}});
+                        else if (std::ranges::find(it->modifiers, iter.mod) == it->modifiers.end())
+                            it->modifiers.emplace_back(iter.mod);
+                    }
+                    drmModeFreePropertyBlob(blob);
+                }
+            }
+        }
+
+        if (extProps.colorEncodingProp || extProps.inFormatsAsyncProp) {
+            backend->backend->log(AQ_LOG_DEBUG,
+                                  std::format("drm: Plane {} ext props: color_encoding={} (bt601={}, bt709={}, bt2020={}), in_formats_async={} ({} formats)", id,
+                                              extProps.colorEncodingProp, extProps.bt601.has_value(), extProps.bt709.has_value(), extProps.bt2020.has_value(),
+                                              extProps.inFormatsAsyncProp, extProps.asyncFormats.size()));
+            setDRMPlaneExt(this, std::move(extProps));
+        } else
+            eraseDRMPlaneExt(this);
+    } else
+        eraseDRMPlaneExt(this);
+
     if (!getDRMProp(backend->gpu->fd, id, props.values.type, &type))
         return false;
 
@@ -2108,6 +2152,7 @@ void Aquamarine::SDRMConnector::releaseFBReferences(DRMFBList* deferred) {
 
 Aquamarine::SDRMConnector::~SDRMConnector() {
     disconnect();
+    eraseDRMConnectorCachedFormat(this);
 }
 
 static int32_t calculateRefresh(const drmModeModeInfo& mode) {
@@ -2662,8 +2707,20 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
     data.cursorHotspot = cursorHotspot;
     data.cursorVisible = cursorVisible;
 
+    const bool CURSOR_ONLY = isDRMCursorOnlyCommit(STATE.committed);
+
     SP<CDRMFB> drmFB;
-    if (backend->shouldBlit()) {
+    if (CURSOR_ONLY) {
+        const auto& EXISTING = connector->crtc->primary ? (connector->crtc->primary->back ? connector->crtc->primary->back : connector->crtc->primary->front) : nullptr;
+        if (EXISTING && !EXISTING->dead)
+            drmFB = EXISTING;
+        else if (STATE.buffer && !backend->shouldBlit())
+            drmFB = CDRMFB::create(STATE.buffer, backend, nullptr);
+        else {
+            requiresSync = true;
+            return false;
+        }
+    } else if (backend->shouldBlit()) {
         if (!backend->rendererState.renderer) {
             backend->log(AQ_LOG_DEBUG, "drm: No renderer attached to backend when required for asynchronous blitting, initializing");
             if (!backend->initMgpu() || !backend->rendererState.renderer || !backend->rendererState.allocator) {
@@ -2768,9 +2825,12 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
     data.committed = STATE.committed;
     if (mgpuFence.isValid())
         data.committed |= COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE;
-    data.flags = DRM_MODE_PAGE_FLIP_EVENT;
-    if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE)
-        data.flags |= DRM_MODE_PAGE_FLIP_ASYNC;
+    data.flags = 0;
+    if (!CURSOR_ONLY) {
+        data.flags = DRM_MODE_PAGE_FLIP_EVENT;
+        if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE)
+            data.flags |= DRM_MODE_PAGE_FLIP_ASYNC;
+    }
     if (STATE.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE)
         data.damage = STATE.damage.copy();
     if (MODE->modeInfo)
@@ -2867,8 +2927,9 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
         (COMMITTED & COutputState::AQ_OUTPUT_STATE_BUFFER) && STATE.buffer && !(COMMITTED & MODESET_PROPERTIES);
 
     const bool NEEDS_RECONFIG = SNAPSHOT.needsReconfig() && !FORMAT_ONLY_FLIP;
+    const bool CURSOR_ONLY    = backend->atomic && enabledState && STATE.enabled && !NEEDS_RECONFIG && !lastCommitNoBuffer && isDRMCursorOnlyCommit(COMMITTED);
 
-    const bool BLOCKING = NEEDS_RECONFIG || !(COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER);
+    const bool BLOCKING = NEEDS_RECONFIG || (!(COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) && !CURSOR_ONLY);
 
     const auto MODE = STATE.mode ? STATE.mode : STATE.customMode;
 
@@ -2899,6 +2960,11 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
             return false;
         }
 
+        if (CURSOR_ONLY && connector->sched.frameInFlight()) {
+            TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Deferring cursor-only commit while a page-flip is in flight"));
+            return false;
+        }
+
         if (STATE.enabled && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER))
             flags |= DRM_MODE_PAGE_FLIP_EVENT;
         if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER))
@@ -2917,8 +2983,8 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
 
     // A commit that carries no new buffer has nothing to blit: STATE.buffer is the one we already copied
     SP<CDRMFB> blittedFB;
-    if (backend->shouldBlit() && !(COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER)) {
-        const auto& LAST = connector->crtc->primary->back ? connector->crtc->primary->back : connector->crtc->primary->front;
+    if ((CURSOR_ONLY || backend->shouldBlit()) && !(COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER)) {
+        const auto& LAST = connector->crtc->primary ? (connector->crtc->primary->back ? connector->crtc->primary->back : connector->crtc->primary->front) : nullptr;
         if (LAST && !LAST->dead)
             blittedFB = LAST;
     }
@@ -3046,7 +3112,9 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
 
     // sometimes, our consumer could f up the swapchain format and change it without the state changing
     bool formatMismatch = false;
-    if (data.mainFB) {
+    if (!data.mainFB && CURSOR_ONLY && blittedFB)
+        data.mainFB = std::move(blittedFB);
+    if (data.mainFB && !CURSOR_ONLY) {
         if (const auto params = data.mainFB->buffer->dmabuf(); params.success && params.format != STATE.drmFormat) {
             // formats mismatch. Update the state format and roll with it
             backend->backend->log(AQ_LOG_WARNING,
@@ -3118,7 +3186,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
     if (acquiredModesetBuffer && (onlyTest || !ok))
         swapchain->rollback();
 
-    if (!ok && !data.modeset && !connector->commitTainted) {
+    if (!ok && !data.modeset && !CURSOR_ONLY && !connector->commitTainted) {
         // attempt to re-modeset, however, flip a tainted flag if the modesetting fails
         // to avoid doing this over and over.
         data.modeset  = true;
@@ -3453,18 +3521,24 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
 
     const auto&        STATE     = SNAPSHOT.state();
     const auto         COMMITTED = STATE.committed;
-    constexpr uint32_t ASYNC_PROPERTIES =
-        COutputState::AQ_OUTPUT_STATE_BUFFER | COutputState::AQ_OUTPUT_STATE_DAMAGE | COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE | COutputState::AQ_OUTPUT_STATE_CURSOR_POS;
+    constexpr uint32_t ASYNC_PROPERTIES = COutputState::AQ_OUTPUT_STATE_BUFFER | COutputState::AQ_OUTPUT_STATE_DAMAGE | COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE |
+        COutputState::AQ_OUTPUT_STATE_CURSOR_POS | COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE;
+    const bool HAS_BUFFER  = (COMMITTED & COutputState::AQ_OUTPUT_STATE_BUFFER) != 0;
+    const bool CURSOR_ONLY = isDRMCursorOnlyCommit(COMMITTED);
 
-    if (!(COMMITTED & COutputState::AQ_OUTPUT_STATE_BUFFER) || (COMMITTED & ~ASYNC_PROPERTIES) || SNAPSHOT.needsReconfig() || lastCommitNoBuffer)
+    if ((!HAS_BUFFER && !CURSOR_ONLY) || (COMMITTED & ~ASYNC_PROPERTIES) || SNAPSHOT.needsReconfig() || lastCommitNoBuffer)
         return {.error = ENOTSUP};
-    if (!STATE.buffer || !STATE.enabled || STATE.drmFormat == DRM_FORMAT_INVALID)
+    if (CURSOR_ONLY && (!connector->crtc->cursor || !connector->atomic.propsCached))
+        return {.error = ENOTSUP};
+    if (!STATE.enabled || STATE.drmFormat == DRM_FORMAT_INVALID)
         return {.error = EINVAL};
-    if (STATE.buffer->attachments.has<CDRMBufferUnimportable>())
+    if (HAS_BUFFER && !STATE.buffer)
+        return {.error = EINVAL};
+    if (HAS_BUFFER && STATE.buffer->attachments.has<CDRMBufferUnimportable>())
         return {.error = backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI ? ENOTSUP : EINVAL};
     if (STATE.adaptiveSync && !(CAPABILITIES & AQ_OUTPUT_COMMIT_CAPABILITY_VRR))
         return {.error = ENOTSUP};
-    if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && !(CAPABILITIES & AQ_OUTPUT_COMMIT_CAPABILITY_TEARING))
+    if (HAS_BUFFER && STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && !(CAPABILITIES & AQ_OUTPUT_COMMIT_CAPABILITY_TEARING))
         return {.error = ENOTSUP};
     if (pendingAsyncCommit || connector->sched.frameInFlight())
         return {.error = EBUSY};
@@ -3481,10 +3555,12 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
     if (!prepareAsyncCommitData(*asyncData->snapshot, data, mgpuFence, mgpuAcquired, requiresSync))
         return {.error = requiresSync ? ENOTSUP : EINVAL};
 
-    const auto MAIN_BUFFER = data.mainFB ? data.mainFB->buffer.lock() : nullptr;
-    const auto ATTRS       = MAIN_BUFFER ? MAIN_BUFFER->dmabuf() : SDMABUFAttrs{};
-    if (ATTRS.success && ATTRS.format != ASYNC_STATE.drmFormat)
-        return {.error = ENOTSUP};
+    if (HAS_BUFFER) {
+        const auto MAIN_BUFFER = data.mainFB ? data.mainFB->buffer.lock() : nullptr;
+        const auto ATTRS       = MAIN_BUFFER ? MAIN_BUFFER->dmabuf() : SDMABUFAttrs{};
+        if (ATTRS.success && ATTRS.format != ASYNC_STATE.drmFormat)
+            return {.error = ENOTSUP};
+    }
 
     const bool LATE_CURSOR = options.lateCursor && cursorVisible && connector->crtc->cursor && cursorMailbox && connector->crtc->cursor->props.values.crtc_x &&
         connector->crtc->cursor->props.values.crtc_y;
@@ -3504,13 +3580,15 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
     if (!atomicRequest)
         return {.error = EINVAL};
 
+    const bool HAS_FLIP_EVENT = (atomicFlags & DRM_MODE_PAGE_FLIP_EVENT) != 0;
+
     asyncData->output        = self.lock();
     asyncData->connector     = connector;
     asyncData->request       = std::move(atomicRequest);
     asyncData->mainBuffer    = asyncData->commitData.mainFB ? asyncData->commitData.mainFB->buffer.lock() : nullptr;
     asyncData->cursorBuffer  = asyncData->commitData.cursorFB ? asyncData->commitData.cursorFB->buffer.lock() : nullptr;
     asyncData->flags         = atomicFlags;
-    asyncData->flipID        = backend->nextPageFlipID();
+    asyncData->flipID        = HAS_FLIP_EVENT ? backend->nextPageFlipID() : 0;
     asyncData->tearing       = asyncData->commitData.flags & DRM_MODE_PAGE_FLIP_ASYNC;
     asyncData->lateCursor    = LATE_CURSOR;
     asyncData->mgpuFence     = std::move(mgpuFence);
@@ -3530,16 +3608,16 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
     auto  request               = makeUnique<SDRMCommitThreadRequest>();
     request->ownerID            = asyncOwnerID;
     request->queueKey           = connector->crtc->id;
+    request->blocksQueue        = HAS_FLIP_EVENT;
     request->targetPresentation = options.targetPresentation;
     if (options.targetPresentation) {
-        auto        leadTime = backend->commitLeadTime;
-        const auto& modeInfo = asyncDataPtr->commitData.modeInfo;
-        if (modeInfo.clock > 0 && modeInfo.htotal > 0 && modeInfo.vtotal > modeInfo.vdisplay) {
-            // Mode vblank duration plus 1ms scheduling slack, clamped to [1.2ms, 4.0ms].
-            const int64_t vblankUs = (sc<int64_t>(modeInfo.vtotal - modeInfo.vdisplay) * sc<int64_t>(modeInfo.htotal) * 1000LL) / sc<int64_t>(modeInfo.clock);
-            leadTime               = std::chrono::microseconds{std::clamp<int64_t>(vblankUs + 1000LL, 1200LL, 4000LL)};
-        }
-        request->submitAt = *options.targetPresentation - leadTime;
+        const auto& modeInfo    = asyncDataPtr->commitData.modeInfo;
+        const auto  vblank      = DRMUtil::modeVBlankDuration(modeInfo);
+        auto        leadTime    = backend->commitLeadTime;
+        if (modeInfo.clock > 0 && modeInfo.htotal > 0 && modeInfo.vtotal > modeInfo.vdisplay)
+            leadTime = std::chrono::microseconds{std::clamp<int64_t>(vblank.count() + 1000LL, 1200LL, 4000LL)};
+        request->vblankDuration = vblank;
+        request->submitAt       = *options.targetPresentation - leadTime;
     }
     request->data = std::move(asyncData);
 
@@ -3553,13 +3631,16 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
         }
         return {.error = ECANCELED};
     }
-    const bool TEARING = asyncDataPtr->commitData.flags & DRM_MODE_PAGE_FLIP_ASYNC;
-    connector->crtc->armPageFlip(connector, TEARING, asyncDataPtr->flipID, *COMMIT_ID, false);
+    if (HAS_FLIP_EVENT) {
+        const bool TEARING = asyncDataPtr->commitData.flags & DRM_MODE_PAGE_FLIP_ASYNC;
+        connector->crtc->armPageFlip(connector, TEARING, asyncDataPtr->flipID, *COMMIT_ID, false);
+        connector->sched.onFrameSubmitted();
+    }
     pendingAsyncCommit = *COMMIT_ID;
-    connector->sched.onFrameSubmitted();
     state->consume(*asyncDataPtr->snapshot);
-    lastCommitNoBuffer = false;
-    needsFrame         = false;
+    if (!CURSOR_ONLY)
+        lastCommitNoBuffer = false;
+    needsFrame = false;
 
     asyncCommitEventPending = true;
     ++backend->m_pendingAsyncCommitEvents;

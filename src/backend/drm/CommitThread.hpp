@@ -30,6 +30,7 @@ namespace Aquamarine {
         uint64_t                                                queueKey = 0;
         std::optional<std::chrono::steady_clock::time_point>    submitAt;
         std::optional<std::chrono::steady_clock::time_point>    targetPresentation;
+        std::chrono::microseconds                               vblankDuration{0};
         bool                                                    blocksQueue = true;
         Hyprutils::Memory::CUniquePointer<IDRMCommitThreadData> data;
     };
@@ -75,6 +76,12 @@ namespace Aquamarine {
             uint64_t ownerID  = 0;
         };
 
+        static constexpr std::chrono::microseconds MAX_ADDITIONAL_SAFETY_MARGIN{3000};
+        static constexpr std::chrono::microseconds MIN_LATE_SAFETY_BUMP{250};
+        static constexpr std::chrono::microseconds EARLY_SAFETY_DECAY_STEP{50};
+
+        static std::chrono::microseconds           computeNextSafetyMargin(std::chrono::microseconds current, std::chrono::microseconds lateness) noexcept;
+
         static Hyprutils::Memory::CUniquePointer<CDRMCommitThread> create(Hyprutils::Memory::CUniquePointer<IDRMCommitSubmitter> submitter,
                                                                           std::chrono::milliseconds pageflipTimeout = std::chrono::milliseconds{5000});
 
@@ -95,6 +102,7 @@ namespace Aquamarine {
         bool                       submitting() const;
         size_t                     cancelledOwnersCount() const;
         size_t                     blockedQueuesCount() const;
+        std::chrono::microseconds  additionalSafetyMargin(uint64_t queueKey) const;
 
       private:
         struct SQueuedRequest {
@@ -138,6 +146,7 @@ namespace Aquamarine {
         std::unordered_map<uint64_t, size_t>                                    m_pausedQueues;
         std::unordered_set<uint64_t>                                            m_cancellingQueues;
         std::unordered_map<uint64_t, size_t>                                    m_cancelledOwners;
+        std::unordered_map<uint64_t, std::chrono::microseconds>                 m_additionalSafetyMargins;
         std::optional<SActiveRequest>                                           m_activeRequest;
         uint64_t                                                                m_lastCommitID = 0;
         uint64_t                                                                m_lastSequence = 0;

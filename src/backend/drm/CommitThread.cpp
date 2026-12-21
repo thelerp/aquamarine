@@ -276,6 +276,28 @@ size_t Aquamarine::CDRMCommitThread::blockedQueuesCount() const {
     return m_blockedQueues.size();
 }
 
+std::chrono::microseconds Aquamarine::CDRMCommitThread::additionalSafetyMargin(uint64_t queueKey) const {
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+    const auto                  it = m_additionalSafetyMargins.find(queueKey);
+    return it == m_additionalSafetyMargins.end() ? std::chrono::microseconds{0} : it->second;
+}
+
+std::chrono::microseconds Aquamarine::CDRMCommitThread::computeNextSafetyMargin(std::chrono::microseconds current, std::chrono::microseconds lateness) noexcept {
+    if (current < std::chrono::microseconds{0})
+        current = std::chrono::microseconds{0};
+
+    if (lateness > std::chrono::microseconds{0}) {
+        const auto bump = std::max(lateness, MIN_LATE_SAFETY_BUMP);
+        return std::min(MAX_ADDITIONAL_SAFETY_MARGIN, current + bump);
+    }
+
+    if (current <= std::chrono::microseconds{0})
+        return std::chrono::microseconds{0};
+
+    const auto decay = std::max(current / 10, EARLY_SAFETY_DECAY_STEP);
+    return current > decay ? current - decay : std::chrono::microseconds{0};
+}
+
 namespace {
 #if defined(__linux__)
     void promoteCommitThreadPriority() {
@@ -345,10 +367,17 @@ void Aquamarine::CDRMCommitThread::run() {
         const auto SUBMIT_RESULT = m_submitter->submit(request->id, *request->data);
         const auto COMPLETED_AT  = std::chrono::steady_clock::now();
 
+        const bool HAS_TARGET      = request->targetPresentation.has_value();
+        const auto TARGET_DEADLINE = HAS_TARGET ? (*request->targetPresentation - request->vblankDuration) : std::chrono::steady_clock::time_point::max();
+        const auto LATENESS_NS     = HAS_TARGET ? std::chrono::duration_cast<std::chrono::nanoseconds>(COMPLETED_AT - TARGET_DEADLINE) : std::chrono::nanoseconds{0};
+        const auto LATENESS        = LATENESS_NS > std::chrono::nanoseconds{0} ?
+            std::chrono::microseconds{std::max<int64_t>(1, (LATENESS_NS.count() + 999) / 1000)} :
+            std::chrono::duration_cast<std::chrono::microseconds>(LATENESS_NS);
+
         SResult    result;
         result.status       = SUBMIT_RESULT.submitted ? AQ_DRM_COMMIT_THREAD_SUBMITTED : AQ_DRM_COMMIT_THREAD_FAILED;
         result.error        = SUBMIT_RESULT.submitted ? 0 : (SUBMIT_RESULT.error > 0 ? SUBMIT_RESULT.error : EIO);
-        result.missedTarget = SUBMIT_RESULT.submitted && request->targetPresentation.has_value() && COMPLETED_AT > *request->targetPresentation;
+        result.missedTarget = SUBMIT_RESULT.submitted && HAS_TARGET && COMPLETED_AT > TARGET_DEADLINE;
         result.completedAt  = COMPLETED_AT;
         result.request      = std::move(request);
         appendResult(std::move(result));
@@ -356,7 +385,17 @@ void Aquamarine::CDRMCommitThread::run() {
         {
             std::lock_guard<std::mutex> lock(m_queueMutex);
             const auto&                 REQUEST = *m_activeRequest;
-            const auto                  BLOCKER = m_blockedQueues.find(REQUEST.queueKey);
+            if (SUBMIT_RESULT.submitted && HAS_TARGET) {
+                const auto currentMargin =
+                    m_additionalSafetyMargins.contains(REQUEST.queueKey) ? m_additionalSafetyMargins.at(REQUEST.queueKey) : std::chrono::microseconds{0};
+                const auto nextMargin = computeNextSafetyMargin(currentMargin, LATENESS);
+                if (nextMargin > std::chrono::microseconds{0})
+                    m_additionalSafetyMargins[REQUEST.queueKey] = nextMargin;
+                else
+                    m_additionalSafetyMargins.erase(REQUEST.queueKey);
+            }
+
+            const auto BLOCKER = m_blockedQueues.find(REQUEST.queueKey);
             if (BLOCKER != m_blockedQueues.end() && BLOCKER->second.commitID == REQUEST.commitID) {
                 if (!SUBMIT_RESULT.submitted)
                     m_blockedQueues.erase(BLOCKER);
@@ -418,10 +457,14 @@ CUniquePointer<SDRMCommitThreadRequest> Aquamarine::CDRMCommitThread::takeNextRe
                 m_cancelledOwners.contains(QUEUED.request->ownerID))
                 continue;
 
-            const auto SUBMIT_AT = QUEUED.request->submitAt.value_or(std::chrono::steady_clock::time_point::min());
-            if (SUBMIT_AT > NOW) {
-                if (!earliestWake || SUBMIT_AT < *earliestWake)
-                    earliestWake = SUBMIT_AT;
+            auto submitAt = QUEUED.request->submitAt.value_or(std::chrono::steady_clock::time_point::min());
+            if (QUEUED.request->submitAt.has_value() && QUEUED.request->targetPresentation.has_value()) {
+                if (const auto marginIt = m_additionalSafetyMargins.find(KEY); marginIt != m_additionalSafetyMargins.end())
+                    submitAt -= marginIt->second;
+            }
+            if (submitAt > NOW) {
+                if (!earliestWake || submitAt < *earliestWake)
+                    earliestWake = submitAt;
                 continue;
             }
 

@@ -414,5 +414,83 @@ int main() {
     EXPECT(watchdogThread->drainTimeouts().empty(), true);
     watchdogThread->stopAndDrain();
 
+    // Adaptive safety margin unit checks (deterministic bump, cap, and decay)
+    EXPECT(CDRMCommitThread::computeNextSafetyMargin(0us, -500us), 0us);
+    EXPECT(CDRMCommitThread::computeNextSafetyMargin(0us, 100us), CDRMCommitThread::MIN_LATE_SAFETY_BUMP);
+    EXPECT(CDRMCommitThread::computeNextSafetyMargin(250us, 1200us), 1450us);
+    EXPECT(CDRMCommitThread::computeNextSafetyMargin(2500us, 1000us), CDRMCommitThread::MAX_ADDITIONAL_SAFETY_MARGIN);
+    EXPECT(CDRMCommitThread::computeNextSafetyMargin(3000us, -100us), 2700us);
+    EXPECT(CDRMCommitThread::computeNextSafetyMargin(2700us, -100us), 2430us);
+    EXPECT(CDRMCommitThread::computeNextSafetyMargin(100us, -100us), 50us);
+    EXPECT(CDRMCommitThread::computeNextSafetyMargin(50us, -100us), 0us);
+    EXPECT(CDRMCommitThread::computeNextSafetyMargin(30us, -100us), 0us);
+
+    // Live thread adaptive margin: vblankDuration offset, late bump, early decay, queue isolation
+    auto paceSubmitter    = makeUnique<CFakeCommitSubmitter>();
+    auto paceSubmitterPtr = paceSubmitter.get();
+    auto paceThread       = CDRMCommitThread::create(std::move(paceSubmitter));
+    EXPECT(!!paceThread, true);
+    EXPECT(paceThread->additionalSafetyMargin(301), 0us);
+    EXPECT(paceThread->additionalSafetyMargin(302), 0us);
+
+    // targetPresentation is 500us ahead, but vblankDuration is 2000us -> deadline is 1500us in the past
+    auto vblankLate                = makeRequest(30, 301, 3001);
+    vblankLate->blocksQueue        = false;
+    vblankLate->targetPresentation = std::chrono::steady_clock::now() + 500us;
+    vblankLate->vblankDuration     = 2000us;
+    const auto VBLANK_LATE_ID      = enqueue(*paceThread, std::move(vblankLate));
+    EXPECT(VBLANK_LATE_ID != 0, true);
+    EXPECT(paceSubmitterPtr->waitForSubmissions(1), true);
+    EXPECT(waitForResults(paceThread->completionFD()), true);
+    auto paceResults = paceThread->drainResults();
+    EXPECT(paceResults.size(), 1U);
+    EXPECT(resultFor(paceResults, VBLANK_LATE_ID)->missedTarget, true);
+
+    const auto BUMPED_MARGIN = paceThread->additionalSafetyMargin(301);
+    EXPECT(BUMPED_MARGIN >= CDRMCommitThread::MIN_LATE_SAFETY_BUMP, true);
+    EXPECT(BUMPED_MARGIN <= CDRMCommitThread::MAX_ADDITIONAL_SAFETY_MARGIN, true);
+    EXPECT(paceThread->additionalSafetyMargin(302), 0us);
+
+    // Early commits decay margin strictly downward back to 0us
+    auto prevMargin = BUMPED_MARGIN;
+    for (int i = 0; i < 60 && prevMargin > 0us; ++i) {
+        auto early                = makeRequest(30, 301, 3100 + i);
+        early->blocksQueue        = false;
+        early->targetPresentation = std::chrono::steady_clock::now() + 50ms;
+        early->vblankDuration     = 1000us;
+        const auto EARLY_ID       = enqueue(*paceThread, std::move(early));
+        EXPECT(EARLY_ID != 0, true);
+        EXPECT(paceSubmitterPtr->waitForSubmissions(static_cast<size_t>(2 + i)), true);
+        EXPECT(waitForResults(paceThread->completionFD()), true);
+        auto earlyResults = paceThread->drainResults();
+        EXPECT(resultFor(earlyResults, EARLY_ID)->missedTarget, false);
+
+        const auto NEXT_MARGIN = paceThread->additionalSafetyMargin(301);
+        EXPECT(NEXT_MARGIN < prevMargin, true);
+        prevMargin = NEXT_MARGIN;
+    }
+    EXPECT(paceThread->additionalSafetyMargin(301), 0us);
+
+    // Verify accumulated margin shifts submitAt earlier
+    auto bigLate                = makeRequest(31, 303, 3300);
+    bigLate->blocksQueue        = false;
+    bigLate->targetPresentation = std::chrono::steady_clock::now() - 5ms;
+    bigLate->vblankDuration     = 1000us;
+    EXPECT(enqueue(*paceThread, std::move(bigLate)) != 0, true);
+    const size_t BEFORE_SHIFT = paceSubmitterPtr->submittedIDs().size();
+    EXPECT(paceSubmitterPtr->waitForSubmissions(BEFORE_SHIFT + 1), true);
+    EXPECT(waitForResults(paceThread->completionFD()), true);
+    paceThread->drainResults();
+    EXPECT(paceThread->additionalSafetyMargin(303), CDRMCommitThread::MAX_ADDITIONAL_SAFETY_MARGIN);
+
+    // With 3ms margin, a submitAt 2ms in the future becomes immediate
+    auto shifted                = makeRequest(31, 303, 3301);
+    shifted->blocksQueue        = false;
+    shifted->targetPresentation = std::chrono::steady_clock::now() + 50ms;
+    shifted->submitAt           = std::chrono::steady_clock::now() + 2ms;
+    EXPECT(enqueue(*paceThread, std::move(shifted)) != 0, true);
+    EXPECT(paceSubmitterPtr->waitForSubmissions(BEFORE_SHIFT + 2, 100ms), true);
+    paceThread->stopAndDrain();
+
     return ret;
 }

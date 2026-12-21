@@ -1,4 +1,5 @@
-#include <aquamarine/backend/DRM.hpp>
+#include "Props.hpp"
+#include <drm_fourcc.h>
 
 extern "C" {
 #include <libseat.h>
@@ -8,6 +9,8 @@ extern "C" {
 }
 
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 
 using namespace Aquamarine;
 using namespace Hyprutils::Memory;
@@ -86,6 +89,21 @@ static const struct prop_info colorrange_info[] = {
 #undef INDEX
 };
 
+struct SPlaneExtraPropSlots {
+    uint32_t props[2] = {0};
+};
+
+static const struct prop_info plane_ext_info[] = {
+    {.name = "COLOR_ENCODING", .index = 0},
+    {.name = "IN_FORMATS_ASYNC", .index = 1},
+};
+
+namespace {
+    std::mutex                                         gPlaneExtMutex;
+    std::unordered_map<const SDRMPlane*, SDRMPlaneExtProps> gPlaneExtMap;
+    std::unordered_map<const SDRMConnector*, uint32_t> gConnectorCachedFormatMap;
+}
+
 namespace Aquamarine {
 
     static int comparePropInfo(const void* arg1, const void* arg2) {
@@ -150,6 +168,208 @@ namespace Aquamarine {
 
     bool getDRMPlaneColorRange(int fd, uint32_t id, SDRMPlane::UDRMPlaneColorRange* out) {
         return scanPropertyEnum(fd, id, out->props, colorrange_info, sizeof(colorrange_info) / sizeof(colorrange_info[0]));
+    }
+
+    bool getDRMPlaneExtProps(int fd, uint32_t id, SDRMPlaneExtProps* out) {
+        if (!out)
+            return false;
+
+        SPlaneExtraPropSlots slots;
+        if (!scanProperties(fd, id, DRM_MODE_OBJECT_PLANE, slots.props, plane_ext_info, sizeof(plane_ext_info) / sizeof(plane_ext_info[0])))
+            return false;
+
+        out->colorEncodingProp  = slots.props[0];
+        out->inFormatsAsyncProp = slots.props[1];
+        return true;
+    }
+
+    bool getDRMPlaneColorEncoding(int fd, uint32_t propId, SDRMPlaneExtProps* out) {
+        if (!out || !propId)
+            return false;
+
+        drmModePropertyRes* prop = drmModeGetProperty(fd, propId);
+        if (!prop)
+            return false;
+
+        for (int i = 0; i < prop->count_enums; ++i) {
+            if (strcmp(prop->enums[i].name, "ITU-R BT.601 YCbCr") == 0)
+                out->bt601 = static_cast<uint32_t>(prop->enums[i].value);
+            else if (strcmp(prop->enums[i].name, "ITU-R BT.709 YCbCr") == 0)
+                out->bt709 = static_cast<uint32_t>(prop->enums[i].value);
+            else if (strcmp(prop->enums[i].name, "ITU-R BT.2020 YCbCr") == 0)
+                out->bt2020 = static_cast<uint32_t>(prop->enums[i].value);
+        }
+
+        drmModeFreeProperty(prop);
+        return true;
+    }
+
+    void setDRMPlaneExt(const SDRMPlane* plane, SDRMPlaneExtProps ext) {
+        if (!plane)
+            return;
+
+        std::lock_guard<std::mutex> lock(gPlaneExtMutex);
+        gPlaneExtMap[plane] = std::move(ext);
+    }
+
+    std::optional<SDRMPlaneExtProps> getDRMPlaneExt(const SDRMPlane* plane) {
+        if (!plane)
+            return std::nullopt;
+
+        std::lock_guard<std::mutex> lock(gPlaneExtMutex);
+        const auto                  it = gPlaneExtMap.find(plane);
+        if (it == gPlaneExtMap.end())
+            return std::nullopt;
+        return it->second;
+    }
+
+    void eraseDRMPlaneExt(const SDRMPlane* plane) {
+        if (!plane)
+            return;
+
+        std::lock_guard<std::mutex> lock(gPlaneExtMutex);
+        gPlaneExtMap.erase(plane);
+    }
+
+    void setDRMConnectorCachedFormat(const SDRMConnector* conn, uint32_t format) {
+        if (!conn)
+            return;
+
+        std::lock_guard<std::mutex> lock(gPlaneExtMutex);
+        gConnectorCachedFormatMap[conn] = format;
+    }
+
+    std::optional<uint32_t> getDRMConnectorCachedFormat(const SDRMConnector* conn) {
+        if (!conn)
+            return std::nullopt;
+
+        std::lock_guard<std::mutex> lock(gPlaneExtMutex);
+        const auto                  it = gConnectorCachedFormatMap.find(conn);
+        if (it == gConnectorCachedFormatMap.end())
+            return std::nullopt;
+        return it->second;
+    }
+
+    void eraseDRMConnectorCachedFormat(const SDRMConnector* conn) {
+        if (!conn)
+            return;
+
+        std::lock_guard<std::mutex> lock(gPlaneExtMutex);
+        gConnectorCachedFormatMap.erase(conn);
+    }
+
+    bool isDRMFormatHighBitDepthYUV(uint32_t drmFormat) noexcept {
+        switch (drmFormat) {
+            case DRM_FORMAT_P010:
+            case DRM_FORMAT_P012:
+            case DRM_FORMAT_P016:
+#ifdef DRM_FORMAT_P210
+            case DRM_FORMAT_P210:
+#endif
+#ifdef DRM_FORMAT_NV15
+            case DRM_FORMAT_NV15:
+#endif
+#ifdef DRM_FORMAT_NV20
+            case DRM_FORMAT_NV20:
+#endif
+#ifdef DRM_FORMAT_NV30
+            case DRM_FORMAT_NV30:
+#endif
+#ifdef DRM_FORMAT_Y210
+            case DRM_FORMAT_Y210:
+#endif
+#ifdef DRM_FORMAT_Y212
+            case DRM_FORMAT_Y212:
+#endif
+#ifdef DRM_FORMAT_Y216
+            case DRM_FORMAT_Y216:
+#endif
+#ifdef DRM_FORMAT_Y410
+            case DRM_FORMAT_Y410:
+#endif
+#ifdef DRM_FORMAT_Y412
+            case DRM_FORMAT_Y412:
+#endif
+#ifdef DRM_FORMAT_Y416
+            case DRM_FORMAT_Y416:
+#endif
+#ifdef DRM_FORMAT_Q410
+            case DRM_FORMAT_Q410:
+#endif
+#ifdef DRM_FORMAT_YUV420_10BIT
+            case DRM_FORMAT_YUV420_10BIT:
+#endif
+                return true;
+            default: return false;
+        }
+    }
+
+    bool isDRMFormatYUV(uint32_t drmFormat) noexcept {
+        if (isDRMFormatHighBitDepthYUV(drmFormat))
+            return true;
+
+        switch (drmFormat) {
+            case DRM_FORMAT_NV12:
+            case DRM_FORMAT_NV21:
+            case DRM_FORMAT_NV16:
+            case DRM_FORMAT_NV61:
+            case DRM_FORMAT_NV24:
+            case DRM_FORMAT_NV42:
+            case DRM_FORMAT_YUV410:
+            case DRM_FORMAT_YVU410:
+            case DRM_FORMAT_YUV411:
+            case DRM_FORMAT_YVU411:
+            case DRM_FORMAT_YUV420:
+            case DRM_FORMAT_YVU420:
+            case DRM_FORMAT_YUV422:
+            case DRM_FORMAT_YVU422:
+            case DRM_FORMAT_YUV444:
+            case DRM_FORMAT_YVU444:
+            case DRM_FORMAT_YUYV:
+            case DRM_FORMAT_YVYU:
+            case DRM_FORMAT_UYVY:
+            case DRM_FORMAT_VYUY:
+            case DRM_FORMAT_AYUV:
+#ifdef DRM_FORMAT_XYUV8888
+            case DRM_FORMAT_XYUV8888:
+#endif
+#ifdef DRM_FORMAT_YUV420_8BIT
+            case DRM_FORMAT_YUV420_8BIT:
+#endif
+#ifdef DRM_FORMAT_Q401
+            case DRM_FORMAT_Q401:
+#endif
+                return true;
+            default: return false;
+        }
+    }
+
+    std::optional<uint32_t> selectDRMPlaneColorEncoding(uint32_t drmFormat, uint32_t width, uint32_t height, bool wideColorGamut, const SDRMPlaneExtProps& ext) noexcept {
+        if (!ext.colorEncodingProp || !isDRMFormatYUV(drmFormat))
+            return std::nullopt;
+
+        if (isDRMFormatHighBitDepthYUV(drmFormat) || wideColorGamut) {
+            if (ext.bt2020.has_value())
+                return ext.bt2020;
+            if (ext.bt709.has_value())
+                return ext.bt709;
+            return ext.bt601;
+        }
+
+        const bool isSD = width > 0 && height > 0 && width < 1280 && height < 720;
+        if (isSD) {
+            if (ext.bt601.has_value())
+                return ext.bt601;
+            if (ext.bt709.has_value())
+                return ext.bt709;
+            return ext.bt2020;
+        }
+
+        if (ext.bt709.has_value())
+            return ext.bt709;
+        if (ext.bt601.has_value())
+            return ext.bt601;
+        return ext.bt2020;
     }
 
     bool getDRMProp(int fd, uint32_t obj, uint32_t prop, uint64_t* ret) {
