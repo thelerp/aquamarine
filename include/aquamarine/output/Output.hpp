@@ -6,6 +6,7 @@
 #include <optional>
 #include <hyprutils/signal/Signal.hpp>
 #include <hyprutils/memory/SharedPtr.hpp>
+#include <hyprutils/math/Box.hpp>
 #include <hyprutils/math/Region.hpp>
 #include <hyprutils/math/Mat3x3.hpp>
 #include <hyprutils/os/FileDescriptor.hpp>
@@ -14,6 +15,9 @@
 #include "../allocator/Swapchain.hpp"
 #include "../buffer/Buffer.hpp"
 #include "../backend/Misc.hpp"
+
+#define AQUAMARINE_HAS_PLANE_BOXES 1
+#define AQUAMARINE_HAS_OVERLAY_PLANES 1
 
 namespace Aquamarine {
 
@@ -48,6 +52,23 @@ namespace Aquamarine {
         AQ_OUTPUT_COLOR_RANGE_AUTO = 0, // leave the driver default
         AQ_OUTPUT_COLOR_RANGE_FULL,     // force full range
         AQ_OUTPUT_COLOR_RANGE_LIMITED,  // force limited (16-235) range
+    };
+
+    struct SPlaneBox {
+        Hyprutils::Math::CBox srcBox;
+        Hyprutils::Math::CBox dstBox;
+
+        bool                  operator==(const SPlaneBox& other) const = default;
+    };
+
+    struct SOverlayPlaneState {
+        Hyprutils::Memory::CSharedPointer<IBuffer> buffer;
+        Hyprutils::Math::CBox                      srcBox;
+        Hyprutils::Math::CBox                      dstBox;
+        int32_t                                    explicitInFence = -1;
+        float                                      opacity         = 1.F;
+        eOutputColorRange                          colorRange      = AQ_OUTPUT_COLOR_RANGE_AUTO;
+        uint32_t                                   zpos            = 0;
     };
 
     class IOutput;
@@ -100,11 +121,14 @@ namespace Aquamarine {
             uint16_t                                       contentType    = DRM_MODE_CONTENT_TYPE_GRAPHICS;
             eOutputColorRange                              colorRange     = AQ_OUTPUT_COLOR_RANGE_AUTO;
             uint8_t                                        maxBpc         = 0; // max link bits per component. 0 = unset (use the highest the connector allows)
+            std::optional<SPlaneBox>                       primaryBox;
+            std::vector<SOverlayPlaneState>                overlayPlanes;
         };
 
         class CSnapshot {
           public:
-            CSnapshot(CSnapshot&&) = default;
+            CSnapshot(CSnapshot&&) noexcept;
+            ~CSnapshot();
 
             const SInternalState& state() const;
             bool                  needsReconfig() const;
@@ -113,18 +137,29 @@ namespace Aquamarine {
           private:
             CSnapshot(const COutputState* owner, const SInternalState& state, const std::array<uint64_t, 17>& generations);
 
-            const COutputState*            m_owner = nullptr;
-            SInternalState                 m_state;
-            std::array<uint64_t, 17>       m_generations = {};
-            Hyprutils::OS::CFileDescriptor m_explicitInFence;
-            int                            m_error = 0;
+            const COutputState*                         m_owner = nullptr;
+            SInternalState                              m_state;
+            std::array<uint64_t, 17>                    m_generations = {};
+            Hyprutils::OS::CFileDescriptor              m_explicitInFence;
+            std::vector<Hyprutils::OS::CFileDescriptor> m_overlayInFences;
+            uint64_t                                    m_overlayGeneration = 0;
+            int                                         m_error             = 0;
 
             friend class COutputState;
+        };
+
+        struct SSavedState {
+            SInternalState           state;
+            std::array<uint64_t, 17> generations       = {};
+            uint64_t                 overlayGeneration = 0;
+            bool                     overlayFencesFresh = false;
         };
 
         const SInternalState& state();
         const SInternalState& state() const;
         CSnapshot             snapshot() const;
+        SSavedState           saveState() const;
+        void                  restoreState(const SSavedState& saved);
         void                  consume(const CSnapshot& snapshot);
         void                  rearm(const CSnapshot& snapshot);
 
@@ -148,13 +183,22 @@ namespace Aquamarine {
         void                  setWideColorGamut(bool wcg);
         void                  setHDRMetadata(const hdr_output_metadata& metadata);
         void                  setContentType(const uint16_t drmContentType);
-        void                  setColorRange(eOutputColorRange range);
-        void                  setMaxBpc(uint8_t maxBpc);
+        void                                   setColorRange(eOutputColorRange range);
+        void                                   setMaxBpc(uint8_t maxBpc);
+        void                                   setPrimaryBox(const Hyprutils::Math::CBox& srcBox, const Hyprutils::Math::CBox& dstBox);
+        void                                   clearPrimaryBox();
+        std::optional<Hyprutils::Math::CBox>   primarySrcBox() const;
+        std::optional<Hyprutils::Math::CBox>   primaryDstBox() const;
+        void                                   setOverlayPlanes(std::vector<SOverlayPlaneState> planes);
+        void                                   clearOverlayPlanes();
+        const std::vector<SOverlayPlaneState>& overlayPlanes() const;
 
       private:
         SInternalState           internalState;
         std::array<uint64_t, 17> propertyGenerations = {};
         uint64_t                 nextGeneration      = 0;
+        uint64_t                 overlayGeneration   = 0;
+        bool                     overlayFencesFresh  = false;
 
         void                     markCommitted(uint32_t properties);
         void                     setExplicitOutFence(int32_t fenceFD);
@@ -271,6 +315,8 @@ namespace Aquamarine {
         virtual bool                                                      pendingIdleFrame() = 0;
         virtual uint32_t                                                  commitCapabilities() const;
         virtual SCommitSubmission                                         commitAsync(const SCommitOptions& options);
+        virtual bool                                                      hasOverlayPlanes() const;
+        virtual std::vector<SDRMFormat>                                   getOverlayFormats() const;
 
         std::string                                                       name, description, make, model, serial;
         SParsedEDID                                                       parsedEDID;

@@ -10,6 +10,15 @@
 using namespace Aquamarine;
 using namespace Hyprutils::Memory;
 
+namespace Aquamarine {
+    class CDRMSafetyTestHelper {
+      public:
+        static void setExplicitOutFence(COutputState& state, int32_t fd) {
+            state.setExplicitOutFence(fd);
+        }
+    };
+}
+
 class CTestOutput : public IOutput {
   public:
     virtual bool commit() {
@@ -143,6 +152,19 @@ int main() {
         EXPECT(fcntl(FENCE_SNAPSHOT.state().explicitInFence, F_GETFD) >= 0, true);
         EXPECT(FENCE_SNAPSHOT.state().explicitOutFence, -1);
         EXPECT(fenceState.takeExplicitOutFence().isValid(), false);
+
+        int outPipe[2] = {-1, -1};
+        EXPECT(pipe(outPipe), 0);
+        if (outPipe[0] >= 0) {
+            close(outPipe[1]);
+            CDRMSafetyTestHelper::setExplicitOutFence(fenceState, outPipe[0]);
+            const auto SAVED = fenceState.saveState();
+            EXPECT(SAVED.state.explicitOutFence, -1);
+            fenceState.restoreState(SAVED);
+            auto takenOut = fenceState.takeExplicitOutFence();
+            EXPECT(takenOut.isValid(), true);
+            EXPECT(takenOut.get(), outPipe[0]);
+        }
     }
 
     output.state->setEnabled(true);

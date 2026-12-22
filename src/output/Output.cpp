@@ -77,6 +77,14 @@ bool Aquamarine::IOutput::destroy() {
     return false;
 }
 
+bool Aquamarine::IOutput::hasOverlayPlanes() const {
+    return false;
+}
+
+std::vector<SDRMFormat> Aquamarine::IOutput::getOverlayFormats() const {
+    return {};
+}
+
 Aquamarine::COutputState::~COutputState() {
     if (internalState.explicitOutFence >= 0) {
         close(internalState.explicitOutFence);
@@ -85,22 +93,52 @@ Aquamarine::COutputState::~COutputState() {
 }
 
 Aquamarine::COutputState::CSnapshot::CSnapshot(const COutputState* owner, const SInternalState& state, const std::array<uint64_t, 17>& generations) :
-    m_owner(owner), m_state(state), m_generations(generations) {
+    m_owner(owner), m_state(state), m_generations(generations), m_overlayGeneration(owner ? owner->overlayGeneration : 0) {
     m_state.explicitOutFence = -1;
 
-    if (!(m_state.committed & AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) || m_state.explicitInFence < 0)
-        return;
-
-    const int DUPLICATED_FD = fcntl(m_state.explicitInFence, F_DUPFD_CLOEXEC, 0);
-    if (DUPLICATED_FD < 0) {
-        m_error                 = errno;
-        m_state.explicitInFence = -1;
-        return;
+    if ((m_state.committed & AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) && m_state.explicitInFence >= 0) {
+        const int DUPLICATED_FD = fcntl(m_state.explicitInFence, F_DUPFD_CLOEXEC, 0);
+        if (DUPLICATED_FD < 0) {
+            m_error                 = errno;
+            m_state.explicitInFence = -1;
+        } else {
+            m_explicitInFence       = Hyprutils::OS::CFileDescriptor{DUPLICATED_FD};
+            m_state.explicitInFence = m_explicitInFence.get();
+        }
     }
 
-    m_explicitInFence       = Hyprutils::OS::CFileDescriptor{DUPLICATED_FD};
-    m_state.explicitInFence = m_explicitInFence.get();
+    const bool fencesFresh = owner ? owner->overlayFencesFresh : false;
+    for (auto& overlay : m_state.overlayPlanes) {
+        if (!fencesFresh || overlay.explicitInFence < 0) {
+            overlay.explicitInFence = -1;
+            continue;
+        }
+
+        const int DUPLICATED_FD = fcntl(overlay.explicitInFence, F_DUPFD_CLOEXEC, 0);
+        if (DUPLICATED_FD < 0) {
+            if (!m_error)
+                m_error = errno;
+            overlay.explicitInFence = -1;
+            continue;
+        }
+
+        m_overlayInFences.emplace_back(DUPLICATED_FD);
+        overlay.explicitInFence = m_overlayInFences.back().get();
+    }
 }
+
+Aquamarine::COutputState::CSnapshot::CSnapshot(CSnapshot&& other) noexcept :
+    m_owner(other.m_owner), m_state(std::move(other.m_state)), m_generations(other.m_generations), m_explicitInFence(std::move(other.m_explicitInFence)),
+    m_overlayInFences(std::move(other.m_overlayInFences)), m_overlayGeneration(other.m_overlayGeneration), m_error(other.m_error) {
+    other.m_owner = nullptr;
+    other.m_state.explicitInFence = -1;
+    other.m_state.primaryBox.reset();
+    other.m_state.overlayPlanes.clear();
+    other.m_overlayGeneration = 0;
+    other.m_error             = 0;
+}
+
+Aquamarine::COutputState::CSnapshot::~CSnapshot() = default;
 
 const Aquamarine::COutputState::SInternalState& Aquamarine::COutputState::CSnapshot::state() const {
     return m_state;
@@ -126,6 +164,26 @@ Aquamarine::COutputState::CSnapshot Aquamarine::COutputState::snapshot() const {
     return CSnapshot{this, internalState, propertyGenerations};
 }
 
+Aquamarine::COutputState::SSavedState Aquamarine::COutputState::saveState() const {
+    SSavedState saved{
+        .state              = internalState,
+        .generations        = propertyGenerations,
+        .overlayGeneration  = overlayGeneration,
+        .overlayFencesFresh = overlayFencesFresh,
+    };
+    saved.state.explicitOutFence = -1;
+    return saved;
+}
+
+void Aquamarine::COutputState::restoreState(const SSavedState& saved) {
+    const int32_t currentOutFence  = internalState.explicitOutFence;
+    internalState                  = saved.state;
+    internalState.explicitOutFence = currentOutFence;
+    propertyGenerations            = saved.generations;
+    overlayGeneration              = saved.overlayGeneration;
+    overlayFencesFresh             = saved.overlayFencesFresh;
+}
+
 void Aquamarine::COutputState::consume(const CSnapshot& snapshot) {
     ASSERT(snapshot.m_owner == this);
     if (snapshot.m_owner != this)
@@ -144,6 +202,12 @@ void Aquamarine::COutputState::consume(const CSnapshot& snapshot) {
         internalState.committed &= ~property;
         if (property == AQ_OUTPUT_STATE_DAMAGE)
             internalState.damage.clear();
+    }
+
+    if (overlayGeneration == snapshot.m_overlayGeneration) {
+        overlayFencesFresh = false;
+        for (auto& overlay : internalState.overlayPlanes)
+            overlay.explicitInFence = -1;
     }
 }
 
@@ -247,6 +311,10 @@ void Aquamarine::COutputState::resetExplicitFences() {
         close(internalState.explicitOutFence);
         internalState.explicitOutFence = -1;
     }
+
+    overlayFencesFresh = false;
+    for (auto& overlay : internalState.overlayPlanes)
+        overlay.explicitInFence = -1;
 }
 
 void Aquamarine::COutputState::setExplicitOutFence(int32_t fenceFD) {
@@ -281,6 +349,50 @@ void Aquamarine::COutputState::setColorRange(eOutputColorRange range) {
 void Aquamarine::COutputState::setMaxBpc(uint8_t maxBpc) {
     internalState.maxBpc = maxBpc;
     markCommitted(AQ_OUTPUT_STATE_MAX_BPC);
+}
+
+void Aquamarine::COutputState::setPrimaryBox(const Hyprutils::Math::CBox& srcBox, const Hyprutils::Math::CBox& dstBox) {
+    internalState.primaryBox = SPlaneBox{.srcBox = srcBox, .dstBox = dstBox};
+}
+
+void Aquamarine::COutputState::clearPrimaryBox() {
+    internalState.primaryBox.reset();
+}
+
+std::optional<Hyprutils::Math::CBox> Aquamarine::COutputState::primarySrcBox() const {
+    if (!internalState.primaryBox.has_value())
+        return std::nullopt;
+    return internalState.primaryBox->srcBox;
+}
+
+std::optional<Hyprutils::Math::CBox> Aquamarine::COutputState::primaryDstBox() const {
+    if (!internalState.primaryBox.has_value())
+        return std::nullopt;
+    return internalState.primaryBox->dstBox;
+}
+
+void Aquamarine::COutputState::setOverlayPlanes(std::vector<SOverlayPlaneState> planes) {
+    if (planes.empty()) {
+        clearOverlayPlanes();
+        return;
+    }
+
+    internalState.overlayPlanes = std::move(planes);
+    ++overlayGeneration;
+    overlayFencesFresh = true;
+}
+
+void Aquamarine::COutputState::clearOverlayPlanes() {
+    if (internalState.overlayPlanes.empty() && !overlayFencesFresh)
+        return;
+
+    internalState.overlayPlanes.clear();
+    ++overlayGeneration;
+    overlayFencesFresh = false;
+}
+
+const std::vector<SOverlayPlaneState>& Aquamarine::COutputState::overlayPlanes() const {
+    return internalState.overlayPlanes;
 }
 
 void Aquamarine::COutputState::markCommitted(uint32_t properties) {
