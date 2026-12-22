@@ -476,8 +476,8 @@ int main() {
     bigLate->blocksQueue        = false;
     bigLate->targetPresentation = std::chrono::steady_clock::now() - 5ms;
     bigLate->vblankDuration     = 1000us;
-    EXPECT(enqueue(*paceThread, std::move(bigLate)) != 0, true);
     const size_t BEFORE_SHIFT = paceSubmitterPtr->submittedIDs().size();
+    EXPECT(enqueue(*paceThread, std::move(bigLate)) != 0, true);
     EXPECT(paceSubmitterPtr->waitForSubmissions(BEFORE_SHIFT + 1), true);
     EXPECT(waitForResults(paceThread->completionFD()), true);
     paceThread->drainResults();
@@ -491,6 +491,30 @@ int main() {
     EXPECT(enqueue(*paceThread, std::move(shifted)) != 0, true);
     EXPECT(paceSubmitterPtr->waitForSubmissions(BEFORE_SHIFT + 2, 100ms), true);
     paceThread->stopAndDrain();
+
+    // 2-deep staging behind an externally blocked queue (ensureQueueBlocked + releaseQueue)
+    auto stagedSubmitter    = makeUnique<CFakeCommitSubmitter>();
+    auto stagedSubmitterPtr = stagedSubmitter.get();
+    auto stagedThread       = CDRMCommitThread::create(std::move(stagedSubmitter));
+    EXPECT(!!stagedThread, true);
+
+    const uint64_t SYNC_BLOCKER_ID = (1ULL << 63) | 77U;
+    stagedThread->ensureQueueBlocked(401, SYNC_BLOCKER_ID, 41);
+    EXPECT(stagedThread->blockedQueuesCount(), 1U);
+
+    const auto STAGED_ID = enqueue(*stagedThread, makeRequest(41, 401, 4100));
+    EXPECT(STAGED_ID != 0, true);
+    EXPECT(stagedSubmitterPtr->waitForSubmissions(1, 25ms), false);
+
+    EXPECT(stagedThread->releaseQueue(401, SYNC_BLOCKER_ID), true);
+    EXPECT(stagedSubmitterPtr->waitForSubmissions(1), true);
+    EXPECT(waitForResults(stagedThread->completionFD()), true);
+    auto stagedResults = stagedThread->drainResults();
+    EXPECT(stagedResults.size(), 1U);
+    EXPECT(resultFor(stagedResults, STAGED_ID) != nullptr, true);
+    EXPECT(resultFor(stagedResults, STAGED_ID)->status, CDRMCommitThread::AQ_DRM_COMMIT_THREAD_SUBMITTED);
+    EXPECT(stagedThread->releaseQueue(401, STAGED_ID), true);
+    stagedThread->stopAndDrain();
 
     return ret;
 }

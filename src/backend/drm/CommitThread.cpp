@@ -162,6 +162,25 @@ bool Aquamarine::CDRMCommitThread::resumeQueue(uint64_t queueKey) {
     return true;
 }
 
+void Aquamarine::CDRMCommitThread::ensureQueueBlocked(uint64_t queueKey, uint64_t commitID, uint64_t ownerID) {
+    if (queueKey == 0 || commitID == 0)
+        return;
+
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+    if (m_blockedQueues.contains(queueKey))
+        return;
+
+    auto deadline = std::chrono::steady_clock::time_point::max();
+    if (m_pageflipTimeout.count() > 0)
+        deadline = std::chrono::steady_clock::now() + m_pageflipTimeout;
+
+    m_blockedQueues[queueKey] = SBlocker{
+        .commitID = commitID,
+        .ownerID  = ownerID,
+        .deadline = deadline,
+    };
+}
+
 bool Aquamarine::CDRMCommitThread::releaseQueue(uint64_t queueKey, uint64_t commitID) {
     if (queueKey == 0 || commitID == 0)
         return false;
@@ -386,9 +405,9 @@ void Aquamarine::CDRMCommitThread::run() {
             std::lock_guard<std::mutex> lock(m_queueMutex);
             const auto&                 REQUEST = *m_activeRequest;
             if (SUBMIT_RESULT.submitted && HAS_TARGET) {
-                const auto currentMargin =
-                    m_additionalSafetyMargins.contains(REQUEST.queueKey) ? m_additionalSafetyMargins.at(REQUEST.queueKey) : std::chrono::microseconds{0};
-                const auto nextMargin = computeNextSafetyMargin(currentMargin, LATENESS);
+                const auto marginIt      = m_additionalSafetyMargins.find(REQUEST.queueKey);
+                const auto currentMargin = marginIt != m_additionalSafetyMargins.end() ? marginIt->second : std::chrono::microseconds{0};
+                const auto nextMargin    = computeNextSafetyMargin(currentMargin, LATENESS);
                 if (nextMargin > std::chrono::microseconds{0})
                     m_additionalSafetyMargins[REQUEST.queueKey] = nextMargin;
                 else

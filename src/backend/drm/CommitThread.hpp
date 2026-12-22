@@ -91,6 +91,7 @@ namespace Aquamarine {
         size_t                     cancelOwner(uint64_t ownerID);
         bool                       pauseQueue(uint64_t queueKey);
         bool                       resumeQueue(uint64_t queueKey);
+        void                       ensureQueueBlocked(uint64_t queueKey, uint64_t commitID, uint64_t ownerID);
         bool                       releaseQueue(uint64_t queueKey, uint64_t commitID);
         std::vector<SResult>       stopAndDrain();
 
