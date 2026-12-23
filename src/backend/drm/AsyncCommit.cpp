@@ -53,6 +53,15 @@ void Aquamarine::CDRMAsyncCommitData::pinBuffers() {
         cursorBuffer->backendPin();
         cursorPinned = true;
     }
+
+    if (overlayPinned.size() < overlayBuffers.size())
+        overlayPinned.resize(overlayBuffers.size(), false);
+    for (size_t i = 0; i < overlayBuffers.size(); ++i) {
+        if (overlayBuffers[i] && !overlayPinned[i]) {
+            overlayBuffers[i]->backendPin();
+            overlayPinned[i] = true;
+        }
+    }
 }
 
 void Aquamarine::CDRMAsyncCommitData::releasePins() {
@@ -64,6 +73,13 @@ void Aquamarine::CDRMAsyncCommitData::releasePins() {
     if (cursorPinned && cursorBuffer) {
         cursorBuffer->backendUnpin();
         cursorPinned = false;
+    }
+
+    for (size_t i = 0; i < overlayBuffers.size() && i < overlayPinned.size(); ++i) {
+        if (overlayPinned[i] && overlayBuffers[i]) {
+            overlayBuffers[i]->backendUnpin();
+            overlayPinned[i] = false;
+        }
     }
 }
 

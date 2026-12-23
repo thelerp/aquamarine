@@ -54,8 +54,13 @@ namespace Aquamarine {
         bool         failed = false;
 
       private:
+        void         emitPlaneFBAndColor(const Hyprutils::Memory::CSharedPointer<SDRMPlane>& plane, const Hyprutils::Memory::CSharedPointer<CDRMFB>& fb, IBuffer* buffer,
+                                         uint32_t crtc, eOutputColorRange colorRange, bool wideColorGamut);
         void         planePropsImpl(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc,
-                                    Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange, bool emitPos);
+                                    Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange, bool emitPos, bool wideColorGamut = false);
+        void         planePropsBox(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc,
+                                   const Hyprutils::Math::CBox& srcBox, const Hyprutils::Math::CBox& dstBox, eOutputColorRange colorRange = AQ_OUTPUT_COLOR_RANGE_AUTO,
+                                   bool wideColorGamut = false);
         void                                             destroyBlob(uint32_t id);
         void                                             commitBlob(uint32_t* current, uint32_t next);
         void                                             rollbackBlob(uint32_t* current, uint32_t next);

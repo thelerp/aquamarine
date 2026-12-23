@@ -135,9 +135,10 @@ namespace Aquamarine {
         union UDRMPlaneProps {
             struct {
                 uint32_t type;
-                uint32_t rotation;   // Not guaranteed to exist
-                uint32_t in_formats; // Not guaranteed to exist
-                uint32_t size_hints; // Not guaranteed to exist
+                uint32_t rotation;         // Not guaranteed to exist
+                uint32_t in_formats;       // Not guaranteed to exist
+                uint32_t in_formats_async; // Not guaranteed to exist
+                uint32_t size_hints;       // Not guaranteed to exist
 
                 // atomic-modesetting only
 
@@ -156,9 +157,14 @@ namespace Aquamarine {
                 uint32_t hotspot_y;
                 uint32_t in_fence_fd;
                 uint32_t color_range;
+                uint32_t color_encoding;   // Not guaranteed to exist
+                uint32_t zpos;             // Not guaranteed to exist
+                uint32_t alpha;            // Not guaranteed to exist
+                uint32_t pixel_blend_mode; // Not guaranteed to exist
             } values;
-            uint32_t props[19] = {0};
+            uint32_t props[24] = {0};
         };
+        static_assert(sizeof(UDRMPlaneProps::values) == sizeof(UDRMPlaneProps::props), "UDRMPlaneProps::props array size mismatch");
         UDRMPlaneProps props;
 
         // only valid when color_range != 0
@@ -170,6 +176,51 @@ namespace Aquamarine {
             uint32_t props[2] = {0};
         };
         UDRMPlaneColorRange colorRange;
+
+        struct SColorEncoding {
+            std::optional<uint32_t> bt601;
+            std::optional<uint32_t> bt709;
+            std::optional<uint32_t> bt2020;
+        } colorEncoding;
+
+        struct SZpos {
+            bool     immutable = false;
+            uint64_t min       = 0;
+            uint64_t max       = 0;
+            uint64_t initial   = 0;
+        } zpos;
+
+        struct SAlpha {
+            uint64_t min   = 0;
+            uint64_t max   = 0xFFFF;
+            bool     dirty = false;
+        } alpha;
+
+        struct SPixelBlendMode {
+            std::optional<uint32_t> none;
+            std::optional<uint32_t> preMultiplied;
+            std::optional<uint32_t> coverage;
+        } pixelBlendMode;
+
+        std::vector<SDRMFormat> asyncFormats;
+    };
+
+    struct SDRMCommittedOverlay {
+        Hyprutils::Memory::CSharedPointer<SDRMPlane> plane;
+        Hyprutils::Memory::CSharedPointer<CDRMFB>    fb;
+        Hyprutils::Math::CBox                        srcBox;
+        Hyprutils::Math::CBox                        dstBox;
+        int32_t                                      explicitInFence = -1;
+        float                                        opacity         = 1.F;
+        eOutputColorRange                            colorRange      = AQ_OUTPUT_COLOR_RANGE_AUTO;
+        uint32_t                                     zpos            = 0;
+    };
+
+    struct SDRMOverlayPlaneSlot {
+        Hyprutils::Memory::CSharedPointer<SDRMPlane> plane;
+        Hyprutils::Memory::CSharedPointer<CDRMFB>    front;
+        Hyprutils::Memory::CSharedPointer<CDRMFB>    back;
+        bool                                         backSet = false;
     };
 
     struct SDRMCRTC {
@@ -192,9 +243,23 @@ namespace Aquamarine {
             } early;
         } pendingFlip;
 
-        uintptr_t armPageFlip(Hyprutils::Memory::CWeakPointer<SDRMConnector> connector, bool async, std::optional<uintptr_t> id = std::nullopt, uint64_t commitID = 0,
-                              bool resultReady = true);
-        void      disarmPageFlip();
+        struct SStagedFlip {
+            uint64_t                                       commitID   = 0;
+            uintptr_t                                      flipID     = 0;
+            bool                                           async      = false;
+            Hyprutils::Memory::CWeakPointer<SDRMConnector> connector;
+            bool                                           earlyValid = false;
+            unsigned int                                   earlySeq   = 0;
+            unsigned int                                   earlySec   = 0;
+            unsigned int                                   earlyUsec  = 0;
+        };
+        std::optional<SStagedFlip> stagedFlip;
+        uint64_t                   syncBlockerID = 0;
+
+        uintptr_t                  armPageFlip(Hyprutils::Memory::CWeakPointer<SDRMConnector> connector, bool async, std::optional<uintptr_t> id = std::nullopt,
+                                               uint64_t commitID = 0, bool resultReady = true);
+        void                       disarmPageFlip();
+        std::optional<SStagedFlip> takeStagedFlip();
 
         struct {
             int gammaSize = 0;
@@ -210,10 +275,11 @@ namespace Aquamarine {
             bool ctmStateKnown = false;
         } atomic;
 
-        Hyprutils::Memory::CSharedPointer<SDRMPlane> primary;
-        Hyprutils::Memory::CSharedPointer<SDRMPlane> cursor;
-        Hyprutils::Memory::CWeakPointer<CDRMBackend> backend;
-        Hyprutils::Memory::CSharedPointer<CDRMFB>    pendingCursor;
+        Hyprutils::Memory::CSharedPointer<SDRMPlane>              primary;
+        Hyprutils::Memory::CSharedPointer<SDRMPlane>              cursor;
+        std::vector<Hyprutils::Memory::CSharedPointer<SDRMPlane>> overlays;
+        Hyprutils::Memory::CWeakPointer<CDRMBackend>              backend;
+        Hyprutils::Memory::CSharedPointer<CDRMFB>                 pendingCursor;
 
         union UDRMCRTCProps {
             struct {
@@ -257,6 +323,8 @@ namespace Aquamarine {
         virtual bool                                                      pendingIdleFrame();
         virtual uint32_t                                                  commitCapabilities() const;
         virtual SCommitSubmission                                         commitAsync(const SCommitOptions& options);
+        virtual bool                                                      hasOverlayPlanes() const;
+        virtual std::vector<SDRMFormat>                                   getOverlayFormats() const;
         void                                                              releaseMgpuResources();
 
         int                                                               getConnectorID();
@@ -295,6 +363,7 @@ namespace Aquamarine {
         friend struct SDRMConnector;
         friend class CDRMLease;
         friend class CDRMBackend;
+        friend class CDRMSafetyTestHelper;
     };
 
     struct SDRMConnectorCommitData {
@@ -302,7 +371,6 @@ namespace Aquamarine {
         COutputState::SInternalState                         outputState;
         Hyprutils::Math::Vector2D                            cursorPos, cursorHotspot;
         bool                                                 cursorVisible    = false;
-        bool                                                 deferCursorPos   = false;
         bool                                                 modeset          = false;
         bool                                                 blocking         = false;
         uint32_t                                             flags            = 0;
@@ -316,6 +384,9 @@ namespace Aquamarine {
         drmModeModeInfo                                      modeInfo;
         std::optional<Hyprutils::Math::Mat3x3>               ctm;
         std::optional<hdr_output_metadata>                   hdrMetadata;
+        bool                                                 deferCursorPos = false;
+        std::optional<SPlaneBox>                             primaryBox;
+        std::vector<SDRMCommittedOverlay>                    overlays;
 
         struct {
             uint32_t gammaLut   = 0;
@@ -370,6 +441,9 @@ namespace Aquamarine {
         IOutput::SParsedEDID                           parseEDID(std::vector<uint8_t> data);
         bool                                           commitState(SDRMConnectorCommitData& data);
         void                                           applyCommit(SDRMConnectorCommitData& data);
+        void                                               applyOverlays(bool enable, const std::vector<SDRMCommittedOverlay>& overlays, DRMFBList& retiredFBs);
+        void                                               presentOverlays(DRMFBList& retiredFBs);
+        std::optional<std::vector<SDRMCommittedOverlay>>   resolveOverlayPlanes(const std::vector<SOverlayPlaneState>& requested, bool isAsync, bool& requiresSync);
         void                                           onPresent(bool primary = true, bool cursor = true, DRMFBList* retired = nullptr);
         void                                           recheckCRTCProps();
         void                                           parseTileInfo();
@@ -409,26 +483,29 @@ namespace Aquamarine {
         bool                                           maxBpcFailed = false;
 
         Hyprutils::Memory::CSharedPointer<SOutputMode> fallbackMode;
+        std::vector<SDRMOverlayPlaneSlot>              overlaySlots;
 
         struct {
             bool vrrEnabled = false;
 
             // last connector_state values successfully committed to the kernel. used
             // to skip re-emitting unchanged values on page-flips (see #265).
-            uint64_t          maxBpc      = 0;
-            uint64_t          colorspace  = 0;
-            uint16_t          contentType = 0;
-            uint32_t          crtcID      = 0;
-            bool              propsCached = false;
-            eOutputColorRange colorRange  = AQ_OUTPUT_COLOR_RANGE_AUTO;
+            uint64_t                 maxBpc      = 0;
+            uint64_t                 colorspace  = 0;
+            uint16_t                 contentType = 0;
+            uint32_t                 crtcID      = 0;
+            bool                     propsCached = false;
+            eOutputColorRange        colorRange  = AQ_OUTPUT_COLOR_RANGE_AUTO;
 
-            bool              planeCached      = false;
-            uint32_t          planeID          = 0;
-            uint32_t          planeCrtcID      = 0;
-            uint32_t          planeWidth       = 0;
-            uint32_t          planeHeight      = 0;
-            eOutputColorRange planeColorRange  = AQ_OUTPUT_COLOR_RANGE_AUTO;
-            bool              planeHasFbDamage = true;
+            bool                     planeCached      = false;
+            uint32_t                 planeID          = 0;
+            uint32_t                 planeCrtcID      = 0;
+            uint32_t                 planeWidth       = 0;
+            uint32_t                 planeHeight      = 0;
+            eOutputColorRange        planeColorRange  = AQ_OUTPUT_COLOR_RANGE_AUTO;
+            bool                     planeHasFbDamage = true;
+            std::optional<uint32_t>  planeFormat;
+            std::optional<SPlaneBox> planePrimaryBox;
         } atomic;
 
         union UDRMConnectorProps {

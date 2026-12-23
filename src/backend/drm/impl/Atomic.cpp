@@ -1,13 +1,17 @@
 #include <aquamarine/backend/drm/Atomic.hpp>
+#include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <drm_mode.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <sys/mman.h>
 #include <optional>
 #include <sstream>
+#include <unordered_set>
 #include "Shared.hpp"
 #include "../Props.hpp"
 #include "../SyncDeadline.hpp"
@@ -29,6 +33,54 @@ namespace {
         return DRM_FORMAT_INVALID;
     }
 
+    std::optional<SPlaneBox> normalizedPrimaryBox(const std::optional<SPlaneBox>& box) {
+        if (!box.has_value() || box->srcBox.empty() || box->dstBox.empty())
+            return std::nullopt;
+        return box;
+    }
+
+    bool boxHasFiniteCoords(const CBox& box) {
+        return std::isfinite(box.x) && std::isfinite(box.y) && std::isfinite(box.w) && std::isfinite(box.h);
+    }
+
+    uint64_t toFixed16_16(double value) {
+        if (!std::isfinite(value))
+            return 0;
+        const double scaled = value * 65536.0;
+        if (!std::isfinite(scaled) || scaled <= 0.0)
+            return 0;
+        constexpr double MAX_VAL = static_cast<double>(std::numeric_limits<uint32_t>::max());
+        if (scaled >= MAX_VAL)
+            return std::numeric_limits<uint32_t>::max();
+        return static_cast<uint64_t>(std::llround(scaled));
+    }
+
+    uint64_t toCrtcSigned(double value) {
+        if (!std::isfinite(value))
+            return 0;
+        constexpr double MIN_VAL = static_cast<double>(std::numeric_limits<int32_t>::min());
+        constexpr double MAX_VAL = static_cast<double>(std::numeric_limits<int32_t>::max());
+        const double     clamped = std::clamp(value, MIN_VAL, MAX_VAL);
+        const int64_t    rounded = std::clamp<int64_t>(std::llround(clamped), std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max());
+        return static_cast<uint64_t>(rounded);
+    }
+
+    uint64_t toCrtcUnsigned(double value) {
+        if (!std::isfinite(value) || value <= 0.0)
+            return 0;
+        constexpr double MAX_VAL = static_cast<double>(std::numeric_limits<int32_t>::max());
+        if (value >= MAX_VAL)
+            return static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+        return static_cast<uint64_t>(std::llround(value));
+    }
+
+    uint64_t encodePlaneAlpha(float opacity, uint64_t alphaMin, uint64_t alphaMax) {
+        if (alphaMax <= alphaMin)
+            return alphaMin;
+        const double clamped = std::isfinite(opacity) ? std::clamp(static_cast<double>(opacity), 0.0, 1.0) : 1.0;
+        return alphaMin + static_cast<uint64_t>(std::llround(clamped * static_cast<double>(alphaMax - alphaMin)));
+    }
+
     void updatePrimaryPlaneCache(SDRMConnector& conn, uint32_t planeID, uint32_t crtcID, const SDRMConnectorCommitData& data, bool hadFbDamage) {
         if (!data.modeset && isDRMCursorOnlyCommit(data.committed))
             return;
@@ -42,12 +94,14 @@ namespace {
                 conn.atomic.planeHeight      = sc<uint32_t>(BUFFER->size.y);
                 conn.atomic.planeColorRange  = data.outputState.colorRange;
                 conn.atomic.planeHasFbDamage = hadFbDamage;
-                setDRMConnectorCachedFormat(&conn, bufferDrmFormat(BUFFER.get()));
+                conn.atomic.planeFormat      = bufferDrmFormat(BUFFER.get());
+                conn.atomic.planePrimaryBox  = normalizedPrimaryBox(data.primaryBox);
                 return;
             }
         }
         conn.atomic.planeCached = false;
-        eraseDRMConnectorCachedFormat(&conn);
+        conn.atomic.planeFormat.reset();
+        conn.atomic.planePrimaryBox.reset();
     }
 }
 
@@ -117,11 +171,15 @@ bool Aquamarine::CDRMAtomicRequest::restateConnectors(SP<SDRMConnector> self) {
         // its existing plane state carries over untouched, which is what we want.
         const auto FRONT = c->crtc->primary ? c->crtc->primary->front : nullptr;
         if (FRONT && !FRONT->dead && !FRONT->buffer.expired()) {
-            // planeProps reads per-connector state off `conn`, so point it at the
-            // head we are restating rather than ours.
+            // planePropsImpl / planePropsBox rely on `conn` for per-connector state, so point
+            // it at the head we are restating rather than ours.
             const auto saved = conn;
             conn             = c;
-            planeProps(c->crtc->primary, FRONT, c->crtc->id, {}, c->atomic.colorRange);
+            const bool restateWcg = c->output && c->output->state && c->output->state->state().wideColorGamut;
+            if (c->atomic.planePrimaryBox.has_value())
+                planePropsBox(c->crtc->primary, FRONT, c->crtc->id, c->atomic.planePrimaryBox->srcBox, c->atomic.planePrimaryBox->dstBox, c->atomic.colorRange, restateWcg);
+            else
+                planePropsImpl(c->crtc->primary, FRONT, c->crtc->id, {}, c->atomic.colorRange, true, restateWcg);
             conn = saved;
         }
 
@@ -145,7 +203,10 @@ void Aquamarine::CDRMAtomicRequest::add(uint32_t id, uint32_t prop, uint64_t val
     if (drmModeAtomicAddProperty(req, id, prop, val) < 0) {
         backend->log(AQ_LOG_ERROR, "atomic drm request: failed to add prop");
         failed = true;
+        return;
     }
+
+    notifyDRMAtomicAdd(id, prop, val);
 }
 
 bool Aquamarine::CDRMAtomicRequest::addRaw(uint32_t id, uint32_t prop, uint64_t val) noexcept {
@@ -169,11 +230,43 @@ CDRMAtomicRequest::SAsyncResult Aquamarine::CDRMAtomicRequest::submitAsync(int d
 
 void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc,
                                                Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange) {
-    planePropsImpl(plane, fb, crtc, pos, colorRange, true);
+    const bool wcg = conn && conn->output && conn->output->state && conn->output->state->state().wideColorGamut;
+    planePropsImpl(plane, fb, crtc, pos, colorRange, true, wcg);
+}
+
+void Aquamarine::CDRMAtomicRequest::emitPlaneFBAndColor(const Hyprutils::Memory::CSharedPointer<SDRMPlane>& plane, const Hyprutils::Memory::CSharedPointer<CDRMFB>& fb,
+                                                        IBuffer* buffer, uint32_t crtc, eOutputColorRange colorRange, bool wideColorGamut) {
+    add(plane->id, plane->props.values.fb_id, fb->id);
+    add(plane->id, plane->props.values.crtc_id, crtc);
+
+    const uint32_t bufferFormat = bufferDrmFormat(buffer);
+    const bool     isYUV        = isDRMFormatYUV(bufferFormat);
+
+    if (plane->props.values.color_range) {
+        std::optional<uint32_t> rangeVal;
+        switch (colorRange) {
+            case AQ_OUTPUT_COLOR_RANGE_FULL: rangeVal = plane->colorRange.values.Full_YCbCr; break;
+            case AQ_OUTPUT_COLOR_RANGE_LIMITED: rangeVal = plane->colorRange.values.Limited_YCbCr; break;
+            case AQ_OUTPUT_COLOR_RANGE_AUTO:
+                if (isYUV)
+                    rangeVal = plane->colorRange.values.Limited_YCbCr;
+                // https://github.com/NVIDIA/open-gpu-kernel-modules/discussions/1105
+                else if (backend->gpuDriver() == AQ_BACKEND_GPU_DRIVER_NVIDIA)
+                    rangeVal = plane->colorRange.values.Full_YCbCr;
+                break;
+        }
+        if (rangeVal)
+            add(plane->id, plane->props.values.color_range, *rangeVal);
+    }
+
+    if (isYUV && plane->props.values.color_encoding) {
+        if (const auto enc = selectDRMPlaneColorEncoding(bufferFormat, sc<uint32_t>(buffer->size.x), sc<uint32_t>(buffer->size.y), wideColorGamut, *plane))
+            add(plane->id, plane->props.values.color_encoding, *enc);
+    }
 }
 
 void Aquamarine::CDRMAtomicRequest::planePropsImpl(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc,
-                                                   Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange, bool emitPos) {
+                                                   Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange, bool emitPos, bool wideColorGamut) {
 
     if (failed)
         return;
@@ -207,39 +300,62 @@ void Aquamarine::CDRMAtomicRequest::planePropsImpl(Hyprutils::Memory::CSharedPoi
     add(plane->id, plane->props.values.src_h, sc<uint64_t>(BUFFER->size.y) << 16U);
     add(plane->id, plane->props.values.crtc_w, sc<uint32_t>(BUFFER->size.x));
     add(plane->id, plane->props.values.crtc_h, sc<uint32_t>(BUFFER->size.y));
-    add(plane->id, plane->props.values.fb_id, fb->id);
-    add(plane->id, plane->props.values.crtc_id, crtc);
-
-    const uint32_t bufferFormat = bufferDrmFormat(BUFFER.get());
-    const bool     isYUV        = isDRMFormatYUV(bufferFormat);
-
-    if (plane->props.values.color_range) {
-        std::optional<uint32_t> rangeVal;
-        switch (colorRange) {
-            case AQ_OUTPUT_COLOR_RANGE_FULL: rangeVal = plane->colorRange.values.Full_YCbCr; break;
-            case AQ_OUTPUT_COLOR_RANGE_LIMITED: rangeVal = plane->colorRange.values.Limited_YCbCr; break;
-            case AQ_OUTPUT_COLOR_RANGE_AUTO:
-                if (isYUV)
-                    rangeVal = plane->colorRange.values.Limited_YCbCr;
-                // https://github.com/NVIDIA/open-gpu-kernel-modules/discussions/1105
-                else if (backend->gpuDriver() == AQ_BACKEND_GPU_DRIVER_NVIDIA)
-                    rangeVal = plane->colorRange.values.Full_YCbCr;
-                break;
-        }
-        if (rangeVal)
-            add(plane->id, plane->props.values.color_range, *rangeVal);
-    }
-
-    if (isYUV) {
-        if (const auto ext = getDRMPlaneExt(plane.get()); ext && ext->colorEncodingProp) {
-            const bool wcg = conn && conn->output && conn->output->state && conn->output->state->state().wideColorGamut;
-            if (const auto enc = selectDRMPlaneColorEncoding(bufferFormat, sc<uint32_t>(BUFFER->size.x), sc<uint32_t>(BUFFER->size.y), wcg, *ext))
-                add(plane->id, ext->colorEncodingProp, *enc);
-        }
-    }
+    emitPlaneFBAndColor(plane, fb, BUFFER.get(), crtc, colorRange, wideColorGamut);
 
     if (emitPos)
         planePropsPos(plane, pos);
+}
+
+void Aquamarine::CDRMAtomicRequest::planePropsBox(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc,
+                                                  const Hyprutils::Math::CBox& srcBox, const Hyprutils::Math::CBox& dstBox, eOutputColorRange colorRange,
+                                                  bool wideColorGamut) {
+    if (failed)
+        return;
+
+    if (!fb || !crtc) {
+        TRACE(backend->log(AQ_LOG_TRACE, std::format("atomic planePropsBox: disabling plane {}", plane->id)));
+        add(plane->id, plane->props.values.fb_id, 0);
+        add(plane->id, plane->props.values.crtc_id, 0);
+        return;
+    }
+
+    const auto BUFFER = fb->buffer.lock();
+    if (!BUFFER) {
+        backend->log(AQ_LOG_ERROR, std::format("atomic planePropsBox: buffer for plane {} is gone", plane->id));
+        failed = true;
+        return;
+    }
+
+    if (!boxHasFiniteCoords(srcBox) || !boxHasFiniteCoords(dstBox)) {
+        backend->log(AQ_LOG_ERROR, std::format("atomic planePropsBox: non-finite box for plane {}", plane->id));
+        failed = true;
+        return;
+    }
+
+    const uint64_t srcX  = toFixed16_16(srcBox.x);
+    const uint64_t srcY  = toFixed16_16(srcBox.y);
+    const uint64_t srcW  = toFixed16_16(srcBox.w);
+    const uint64_t srcH  = toFixed16_16(srcBox.h);
+    const uint64_t crtcX = toCrtcSigned(dstBox.x);
+    const uint64_t crtcY = toCrtcSigned(dstBox.y);
+    const uint64_t crtcW = toCrtcUnsigned(dstBox.w);
+    const uint64_t crtcH = toCrtcUnsigned(dstBox.h);
+
+    if (srcW == 0 || srcH == 0 || crtcW == 0 || crtcH == 0) {
+        backend->log(AQ_LOG_ERROR, std::format("atomic planePropsBox: degenerate box for plane {} (src {}x{}, crtc {}x{})", plane->id, srcW, srcH, crtcW, crtcH));
+        failed = true;
+        return;
+    }
+
+    add(plane->id, plane->props.values.src_x, srcX);
+    add(plane->id, plane->props.values.src_y, srcY);
+    add(plane->id, plane->props.values.src_w, srcW);
+    add(plane->id, plane->props.values.src_h, srcH);
+    add(plane->id, plane->props.values.crtc_x, crtcX);
+    add(plane->id, plane->props.values.crtc_y, crtcY);
+    add(plane->id, plane->props.values.crtc_w, crtcW);
+    add(plane->id, plane->props.values.crtc_h, crtcH);
+    emitPlaneFBAndColor(plane, fb, BUFFER.get(), crtc, colorRange, wideColorGamut);
 }
 
 void Aquamarine::CDRMAtomicRequest::planePropsPos(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Math::Vector2D pos) {
@@ -369,16 +485,18 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
             if (connector->crtc->props.values.vrr_enabled && (forceConnProps || connector->atomic.vrrEnabled != STATE.adaptiveSync))
                 add(connector->crtc->id, connector->crtc->props.values.vrr_enabled, (uint64_t)STATE.adaptiveSync);
 
-            bool planeStaticCached = false;
-            bool prevHasFbDamage   = true;
+            const auto primaryBox = normalizedPrimaryBox(data.primaryBox);
+
+            bool       planeStaticCached = false;
+            bool       prevHasFbDamage   = true;
             if (!forceConnProps && connector->atomic.planeCached && data.mainFB && connector->crtc->primary) {
                 if (const auto BUFFER = data.mainFB->buffer.lock()) {
                     const uint32_t w             = sc<uint32_t>(BUFFER->size.x);
                     const uint32_t h             = sc<uint32_t>(BUFFER->size.y);
-                    const auto     cachedFormat  = getDRMConnectorCachedFormat(connector.get());
                     const uint32_t currentFormat = bufferDrmFormat(BUFFER.get());
                     if (connector->atomic.planeID == connector->crtc->primary->id && connector->atomic.planeCrtcID == connector->crtc->id && connector->atomic.planeWidth == w &&
-                        connector->atomic.planeHeight == h && connector->atomic.planeColorRange == STATE.colorRange && cachedFormat.has_value() && *cachedFormat == currentFormat) {
+                        connector->atomic.planeHeight == h && connector->atomic.planeColorRange == STATE.colorRange && connector->atomic.planeFormat.has_value() &&
+                        *connector->atomic.planeFormat == currentFormat && connector->atomic.planePrimaryBox == primaryBox) {
                         planeStaticCached = true;
                         prevHasFbDamage   = connector->atomic.planeHasFbDamage;
                     }
@@ -387,31 +505,77 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
 
             if (planeStaticCached)
                 add(connector->crtc->primary->id, connector->crtc->primary->props.values.fb_id, data.mainFB->id);
+            else if (primaryBox.has_value())
+                planePropsBox(connector->crtc->primary, data.mainFB, connector->crtc->id, primaryBox->srcBox, primaryBox->dstBox, STATE.colorRange, STATE.wideColorGamut);
             else
-                planeProps(connector->crtc->primary, data.mainFB, connector->crtc->id, {}, STATE.colorRange);
+                planePropsImpl(connector->crtc->primary, data.mainFB, connector->crtc->id, {}, STATE.colorRange, true, STATE.wideColorGamut);
 
-            const bool hasExplicitFence =
-                connector->output && connector->output->supportsExplicit && (data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) && STATE.explicitInFence >= 0;
-            if (hasExplicitFence) {
-                add(connector->crtc->primary->id, connector->crtc->primary->props.values.in_fence_fd, STATE.explicitInFence);
-                if (!data.test && connector->output) {
-                    const auto target = data.targetPresentation.has_value() ? data.targetPresentation : connector->output->nextVBlank();
-                    if (target.has_value())
-                        DRMUtil::setSyncDeadlineFd(STATE.explicitInFence, DRMUtil::syncDeadlineForTarget(*target, data.modeInfo));
+            auto attachPlaneInFence = [&](const SP<SDRMPlane>& plane, const SP<CDRMFB>& fb, int32_t inFenceFd, bool allowExplicitFence) {
+                if (allowExplicitFence && inFenceFd >= 0 && plane->props.values.in_fence_fd) {
+                    add(plane->id, plane->props.values.in_fence_fd, inFenceFd);
+                    if (!data.test && connector->output) {
+                        const auto target = data.targetPresentation.has_value() ? data.targetPresentation : connector->output->nextVBlank();
+                        if (target.has_value())
+                            DRMUtil::setSyncDeadlineFd(inFenceFd, DRMUtil::syncDeadlineForTarget(*target, data.modeInfo));
+                    }
+                } else if (!data.test && fb && connector->output) {
+                    if (const auto BUFFER = fb->buffer.lock()) {
+                        const auto target = data.targetPresentation.has_value() ? data.targetPresentation : connector->output->nextVBlank();
+                        if (target.has_value())
+                            DRMUtil::setSyncDeadline(BUFFER.get(), DRMUtil::syncDeadlineForTarget(*target, data.modeInfo));
+                    }
                 }
-            } else if (!data.test && data.mainFB && connector->output) {
-                if (const auto BUFFER = data.mainFB->buffer.lock()) {
-                    const auto target = data.targetPresentation.has_value() ? data.targetPresentation : connector->output->nextVBlank();
-                    if (target.has_value())
-                        DRMUtil::setSyncDeadline(BUFFER.get(), DRMUtil::syncDeadlineForTarget(*target, data.modeInfo));
-                }
-            }
+            };
+
+            const bool primaryExplicit =
+                connector->output && connector->output->supportsExplicit && (data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE);
+            attachPlaneInFence(connector->crtc->primary, data.mainFB, STATE.explicitInFence, primaryExplicit);
 
             if (connector->crtc->primary->props.values.fb_damage_clips && (forceConnProps || data.atomic.fbDamage != 0 || prevHasFbDamage))
                 add(connector->crtc->primary->id, connector->crtc->primary->props.values.fb_damage_clips, data.atomic.fbDamage);
+
+            const uint64_t primaryZpos = drmPrimaryZpos(connector->crtc.get());
+
+            std::unordered_set<uint32_t> usedOverlayPlaneIDs;
+            for (size_t idx = 0; idx < data.overlays.size(); ++idx) {
+                const auto& ov = data.overlays[idx];
+                if (!ov.plane || !ov.fb)
+                    continue;
+
+                usedOverlayPlaneIDs.emplace(ov.plane->id);
+                planePropsBox(ov.plane, ov.fb, connector->crtc->id, ov.srcBox, ov.dstBox, ov.colorRange, STATE.wideColorGamut);
+
+                const bool overlayExplicit = !connector->output || connector->output->supportsExplicit;
+                attachPlaneInFence(ov.plane, ov.fb, ov.explicitInFence, overlayExplicit);
+
+                if (ov.plane->props.values.zpos && !ov.plane->zpos.immutable) {
+                    const uint64_t desiredZpos = ov.zpos > 0 ? std::max<uint64_t>(static_cast<uint64_t>(ov.zpos), primaryZpos + 1) : (primaryZpos + 1 + idx);
+                    const uint64_t clampedZpos =
+                        (ov.plane->zpos.max >= ov.plane->zpos.min) ? std::clamp<uint64_t>(desiredZpos, ov.plane->zpos.min, ov.plane->zpos.max) : desiredZpos;
+                    add(ov.plane->id, ov.plane->props.values.zpos, clampedZpos);
+                }
+                if (ov.plane->props.values.alpha && (ov.opacity < 1.F || ov.plane->alpha.dirty))
+                    add(ov.plane->id, ov.plane->props.values.alpha, encodePlaneAlpha(ov.opacity, ov.plane->alpha.min, ov.plane->alpha.max));
+            }
+
+            if (!usedOverlayPlaneIDs.empty() && connector->crtc->primary && connector->crtc->primary->props.values.zpos && !connector->crtc->primary->zpos.immutable)
+                add(connector->crtc->primary->id, connector->crtc->primary->props.values.zpos, primaryZpos);
+
+            for (const auto& slot : connector->overlaySlots) {
+                if (!slot.plane || usedOverlayPlaneIDs.contains(slot.plane->id))
+                    continue;
+                add(slot.plane->id, slot.plane->props.values.fb_id, 0);
+                add(slot.plane->id, slot.plane->props.values.crtc_id, 0);
+            }
         }
     } else {
         planeProps(connector->crtc->primary, nullptr, 0, {});
+        for (const auto& slot : connector->overlaySlots) {
+            if (!slot.plane)
+                continue;
+            add(slot.plane->id, slot.plane->props.values.fb_id, 0);
+            add(slot.plane->id, slot.plane->props.values.crtc_id, 0);
+        }
     }
 }
 
@@ -439,14 +603,15 @@ void Aquamarine::CDRMAtomicRequest::addConnectorCursor(Hyprutils::Memory::CShare
 
     if (enable) {
         if (data.committed & COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE || data.committed & COutputState::AQ_OUTPUT_STATE_CURSOR_POS) {
+            const bool deferCursorPos = data.deferCursorPos;
             TRACE(backend->log(AQ_LOG_TRACE, data.committed & COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE ? "atomic addConnector cursor shape" : "atomic addConnector cursor pos"));
             if (data.committed & COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE) {
                 if (!data.cursorVisible)
                     planeProps(connector->crtc->cursor, nullptr, 0, {});
                 else
                     planePropsImpl(connector->crtc->cursor, data.cursorFB, connector->crtc->id, data.cursorPos - data.cursorHotspot, AQ_OUTPUT_COLOR_RANGE_AUTO,
-                                   !data.deferCursorPos);
-            } else if (data.cursorVisible && !data.deferCursorPos)
+                                   !deferCursorPos, data.outputState.wideColorGamut);
+            } else if (data.cursorVisible && !deferCursorPos)
                 planePropsPos(connector->crtc->cursor, data.cursorPos - data.cursorHotspot);
         }
     } else
@@ -531,7 +696,8 @@ void Aquamarine::CDRMAtomicRequest::rollback(SDRMConnectorCommitData& data) {
     rollbackBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
     destroyBlob(data.atomic.fbDamage);
     conn->atomic.planeCached = false;
-    eraseDRMConnectorCachedFormat(conn.get());
+    conn->atomic.planeFormat.reset();
+    conn->atomic.planePrimaryBox.reset();
 }
 
 void Aquamarine::CDRMAtomicRequest::cleanupTest(SDRMConnectorCommitData& data) {
@@ -821,7 +987,8 @@ bool Aquamarine::CDRMAtomicImpl::reset() {
         for (auto const& conn : backend->connectors) {
             conn->atomic.propsCached = false;
             conn->atomic.planeCached = false;
-            eraseDRMConnectorCachedFormat(conn.get());
+            conn->atomic.planeFormat.reset();
+            conn->atomic.planePrimaryBox.reset();
         }
     }
 

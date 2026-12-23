@@ -8,13 +8,10 @@ extern "C" {
 #include <xf86drmMode.h>
 }
 
+#include <atomic>
 #include <cstring>
-#include <mutex>
-#include <unordered_map>
 
 using namespace Aquamarine;
-using namespace Hyprutils::Memory;
-#define SP CSharedPointer
 
 struct prop_info {
     const char* name;
@@ -58,8 +55,10 @@ static const struct prop_info crtc_info[] = {
 #undef INDEX
 };
 
+// Must stay strictly sorted in ASCII (strcmp) order for bsearch.
 static const struct prop_info plane_info[] = {
 #define INDEX(name) (offsetof(SDRMPlane::UDRMPlaneProps, values.name) / sizeof(uint32_t))
+    {.name = "COLOR_ENCODING", .index = INDEX(color_encoding)},
     {.name = "COLOR_RANGE", .index = INDEX(color_range)},
     {.name = "CRTC_H", .index = INDEX(crtc_h)},
     {.name = "CRTC_ID", .index = INDEX(crtc_id)},
@@ -72,13 +71,17 @@ static const struct prop_info plane_info[] = {
     {.name = "HOTSPOT_Y", .index = INDEX(hotspot_y)},
     {.name = "IN_FENCE_FD", .index = INDEX(in_fence_fd)},
     {.name = "IN_FORMATS", .index = INDEX(in_formats)},
+    {.name = "IN_FORMATS_ASYNC", .index = INDEX(in_formats_async)},
     {.name = "SIZE_HINTS", .index = INDEX(size_hints)},
     {.name = "SRC_H", .index = INDEX(src_h)},
     {.name = "SRC_W", .index = INDEX(src_w)},
     {.name = "SRC_X", .index = INDEX(src_x)},
     {.name = "SRC_Y", .index = INDEX(src_y)},
+    {.name = "alpha", .index = INDEX(alpha)},
+    {.name = "pixel_blend_mode", .index = INDEX(pixel_blend_mode)},
     {.name = "rotation", .index = INDEX(rotation)},
     {.name = "type", .index = INDEX(type)},
+    {.name = "zpos", .index = INDEX(zpos)},
 #undef INDEX
 };
 
@@ -89,19 +92,8 @@ static const struct prop_info colorrange_info[] = {
 #undef INDEX
 };
 
-struct SPlaneExtraPropSlots {
-    uint32_t props[2] = {0};
-};
-
-static const struct prop_info plane_ext_info[] = {
-    {.name = "COLOR_ENCODING", .index = 0},
-    {.name = "IN_FORMATS_ASYNC", .index = 1},
-};
-
 namespace {
-    std::mutex                                         gPlaneExtMutex;
-    std::unordered_map<const SDRMPlane*, SDRMPlaneExtProps> gPlaneExtMap;
-    std::unordered_map<const SDRMConnector*, uint32_t> gConnectorCachedFormatMap;
+    std::atomic<const SDRMAtomicAddObserver*> gAtomicObserver{nullptr};
 }
 
 namespace Aquamarine {
@@ -150,6 +142,16 @@ namespace Aquamarine {
         return true;
     }
 
+    void setDRMAtomicAddObserver(const SDRMAtomicAddObserver* observer) noexcept {
+        gAtomicObserver.store(observer, std::memory_order_release);
+    }
+
+    void notifyDRMAtomicAdd(uint32_t objId, uint32_t propId, uint64_t val) noexcept {
+        const auto* observer = gAtomicObserver.load(std::memory_order_acquire);
+        if (observer && observer->fn)
+            observer->fn(objId, propId, val, observer->userData);
+    }
+
     bool getDRMConnectorProps(int fd, uint32_t id, SDRMConnector::UDRMConnectorProps* out) {
         return scanProperties(fd, id, DRM_MODE_OBJECT_CONNECTOR, out->props, connector_info, sizeof(connector_info) / sizeof(connector_info[0]));
     }
@@ -170,20 +172,7 @@ namespace Aquamarine {
         return scanPropertyEnum(fd, id, out->props, colorrange_info, sizeof(colorrange_info) / sizeof(colorrange_info[0]));
     }
 
-    bool getDRMPlaneExtProps(int fd, uint32_t id, SDRMPlaneExtProps* out) {
-        if (!out)
-            return false;
-
-        SPlaneExtraPropSlots slots;
-        if (!scanProperties(fd, id, DRM_MODE_OBJECT_PLANE, slots.props, plane_ext_info, sizeof(plane_ext_info) / sizeof(plane_ext_info[0])))
-            return false;
-
-        out->colorEncodingProp  = slots.props[0];
-        out->inFormatsAsyncProp = slots.props[1];
-        return true;
-    }
-
-    bool getDRMPlaneColorEncoding(int fd, uint32_t propId, SDRMPlaneExtProps* out) {
+    bool getDRMPlaneColorEncoding(int fd, uint32_t propId, SDRMPlane* out) {
         if (!out || !propId)
             return false;
 
@@ -193,69 +182,76 @@ namespace Aquamarine {
 
         for (int i = 0; i < prop->count_enums; ++i) {
             if (strcmp(prop->enums[i].name, "ITU-R BT.601 YCbCr") == 0)
-                out->bt601 = static_cast<uint32_t>(prop->enums[i].value);
+                out->colorEncoding.bt601 = static_cast<uint32_t>(prop->enums[i].value);
             else if (strcmp(prop->enums[i].name, "ITU-R BT.709 YCbCr") == 0)
-                out->bt709 = static_cast<uint32_t>(prop->enums[i].value);
+                out->colorEncoding.bt709 = static_cast<uint32_t>(prop->enums[i].value);
             else if (strcmp(prop->enums[i].name, "ITU-R BT.2020 YCbCr") == 0)
-                out->bt2020 = static_cast<uint32_t>(prop->enums[i].value);
+                out->colorEncoding.bt2020 = static_cast<uint32_t>(prop->enums[i].value);
         }
 
         drmModeFreeProperty(prop);
         return true;
     }
 
-    void setDRMPlaneExt(const SDRMPlane* plane, SDRMPlaneExtProps ext) {
-        if (!plane)
-            return;
+    bool getDRMPlaneZpos(int fd, uint32_t planeId, uint32_t propId, SDRMPlane* out) {
+        if (!out || !propId)
+            return false;
 
-        std::lock_guard<std::mutex> lock(gPlaneExtMutex);
-        gPlaneExtMap[plane] = std::move(ext);
+        drmModePropertyRes* prop = drmModeGetProperty(fd, propId);
+        if (!prop)
+            return false;
+
+        out->zpos.immutable = (prop->flags & DRM_MODE_PROP_IMMUTABLE) != 0;
+        if (drmModeGetPropertyType(prop) == DRM_MODE_PROP_RANGE && prop->count_values >= 2) {
+            out->zpos.min = prop->values[0];
+            out->zpos.max = prop->values[1];
+        }
+        drmModeFreeProperty(prop);
+
+        uint64_t initial = out->zpos.min;
+        if (getDRMProp(fd, planeId, propId, &initial))
+            out->zpos.initial = initial;
+        else
+            out->zpos.initial = out->zpos.min;
+
+        return true;
     }
 
-    std::optional<SDRMPlaneExtProps> getDRMPlaneExt(const SDRMPlane* plane) {
-        if (!plane)
-            return std::nullopt;
+    bool getDRMPlaneAlpha(int fd, uint32_t propId, SDRMPlane* out) {
+        if (!out || !propId)
+            return false;
 
-        std::lock_guard<std::mutex> lock(gPlaneExtMutex);
-        const auto                  it = gPlaneExtMap.find(plane);
-        if (it == gPlaneExtMap.end())
-            return std::nullopt;
-        return it->second;
+        drmModePropertyRes* prop = drmModeGetProperty(fd, propId);
+        if (!prop)
+            return false;
+
+        if (drmModeGetPropertyType(prop) == DRM_MODE_PROP_RANGE && prop->count_values >= 2) {
+            out->alpha.min = prop->values[0];
+            out->alpha.max = prop->values[1];
+        }
+        drmModeFreeProperty(prop);
+        return true;
     }
 
-    void eraseDRMPlaneExt(const SDRMPlane* plane) {
-        if (!plane)
-            return;
+    bool getDRMPlanePixelBlendMode(int fd, uint32_t propId, SDRMPlane* out) {
+        if (!out || !propId)
+            return false;
 
-        std::lock_guard<std::mutex> lock(gPlaneExtMutex);
-        gPlaneExtMap.erase(plane);
-    }
+        drmModePropertyRes* prop = drmModeGetProperty(fd, propId);
+        if (!prop)
+            return false;
 
-    void setDRMConnectorCachedFormat(const SDRMConnector* conn, uint32_t format) {
-        if (!conn)
-            return;
+        for (int i = 0; i < prop->count_enums; ++i) {
+            if (strcmp(prop->enums[i].name, "None") == 0)
+                out->pixelBlendMode.none = static_cast<uint32_t>(prop->enums[i].value);
+            else if (strcmp(prop->enums[i].name, "Pre-multiplied") == 0)
+                out->pixelBlendMode.preMultiplied = static_cast<uint32_t>(prop->enums[i].value);
+            else if (strcmp(prop->enums[i].name, "Coverage") == 0)
+                out->pixelBlendMode.coverage = static_cast<uint32_t>(prop->enums[i].value);
+        }
 
-        std::lock_guard<std::mutex> lock(gPlaneExtMutex);
-        gConnectorCachedFormatMap[conn] = format;
-    }
-
-    std::optional<uint32_t> getDRMConnectorCachedFormat(const SDRMConnector* conn) {
-        if (!conn)
-            return std::nullopt;
-
-        std::lock_guard<std::mutex> lock(gPlaneExtMutex);
-        const auto                  it = gConnectorCachedFormatMap.find(conn);
-        if (it == gConnectorCachedFormatMap.end())
-            return std::nullopt;
-        return it->second;
-    }
-
-    void eraseDRMConnectorCachedFormat(const SDRMConnector* conn) {
-        if (!conn)
-            return;
-
-        std::lock_guard<std::mutex> lock(gPlaneExtMutex);
-        gConnectorCachedFormatMap.erase(conn);
+        drmModeFreeProperty(prop);
+        return true;
     }
 
     bool isDRMFormatHighBitDepthYUV(uint32_t drmFormat) noexcept {
@@ -344,32 +340,32 @@ namespace Aquamarine {
         }
     }
 
-    std::optional<uint32_t> selectDRMPlaneColorEncoding(uint32_t drmFormat, uint32_t width, uint32_t height, bool wideColorGamut, const SDRMPlaneExtProps& ext) noexcept {
-        if (!ext.colorEncodingProp || !isDRMFormatYUV(drmFormat))
+    std::optional<uint32_t> selectDRMPlaneColorEncoding(uint32_t drmFormat, uint32_t width, uint32_t height, bool wideColorGamut, const SDRMPlane& plane) noexcept {
+        if (!plane.props.values.color_encoding || !isDRMFormatYUV(drmFormat))
             return std::nullopt;
 
         if (isDRMFormatHighBitDepthYUV(drmFormat) || wideColorGamut) {
-            if (ext.bt2020.has_value())
-                return ext.bt2020;
-            if (ext.bt709.has_value())
-                return ext.bt709;
-            return ext.bt601;
+            if (plane.colorEncoding.bt2020.has_value())
+                return plane.colorEncoding.bt2020;
+            if (plane.colorEncoding.bt709.has_value())
+                return plane.colorEncoding.bt709;
+            return plane.colorEncoding.bt601;
         }
 
         const bool isSD = width > 0 && height > 0 && width < 1280 && height < 720;
         if (isSD) {
-            if (ext.bt601.has_value())
-                return ext.bt601;
-            if (ext.bt709.has_value())
-                return ext.bt709;
-            return ext.bt2020;
+            if (plane.colorEncoding.bt601.has_value())
+                return plane.colorEncoding.bt601;
+            if (plane.colorEncoding.bt709.has_value())
+                return plane.colorEncoding.bt709;
+            return plane.colorEncoding.bt2020;
         }
 
-        if (ext.bt709.has_value())
-            return ext.bt709;
-        if (ext.bt601.has_value())
-            return ext.bt601;
-        return ext.bt2020;
+        if (plane.colorEncoding.bt709.has_value())
+            return plane.colorEncoding.bt709;
+        if (plane.colorEncoding.bt601.has_value())
+            return plane.colorEncoding.bt601;
+        return plane.colorEncoding.bt2020;
     }
 
     bool getDRMProp(int fd, uint32_t obj, uint32_t prop, uint64_t* ret) {

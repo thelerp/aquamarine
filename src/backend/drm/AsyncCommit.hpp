@@ -37,6 +37,7 @@ namespace Aquamarine {
         Hyprutils::Memory::CSharedPointer<SDRMConnector>                   connector;
         Hyprutils::Memory::CSharedPointer<IBuffer>                         mainBuffer;
         Hyprutils::Memory::CSharedPointer<IBuffer>                         cursorBuffer;
+        std::vector<Hyprutils::Memory::CSharedPointer<IBuffer>>            overlayBuffers;
         Hyprutils::Memory::CSharedPointer<CSwapchain>                      mgpuSwapchain;
         Hyprutils::OS::CFileDescriptor                                     mgpuFence;
         Hyprutils::Memory::CAtomicSharedPointer<CDRMCursorPositionMailbox> cursorMailbox;
@@ -50,6 +51,7 @@ namespace Aquamarine {
         bool                                                               tearing      = false;
         bool                                                               mainPinned   = false;
         bool                                                               cursorPinned = false;
+        std::vector<bool>                                                  overlayPinned;
         bool                                                               mgpuAcquired = false;
     };
 

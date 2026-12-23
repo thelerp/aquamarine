@@ -15,6 +15,7 @@
 #include <thread>
 #include <deque>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstring>
 #include <filesystem>
 #include <system_error>
@@ -162,6 +163,158 @@ static bool planeTakesBuffer(SP<SDRMPlane> plane, SP<IBuffer> buffer) {
         return true;
 
     return std::ranges::any_of(plane->formats, [&ATTRS](const auto& f) { return f.drmFormat == ATTRS.format && std::ranges::contains(f.modifiers, ATTRS.modifier); });
+}
+
+std::optional<std::vector<SDRMCommittedOverlay>> Aquamarine::SDRMConnector::resolveOverlayPlanes(const std::vector<SOverlayPlaneState>& requested, bool isAsync,
+                                                                                                 bool& requiresSync) {
+    if (requested.empty())
+        return std::vector<SDRMCommittedOverlay>{};
+
+    const auto bk = backend.lock();
+    if (!crtc || !bk || !bk->atomic)
+        return std::nullopt;
+
+    if (bk->shouldBlit()) {
+        if (isAsync)
+            requiresSync = true;
+        return std::nullopt;
+    }
+
+    const auto& availablePlanes = crtc->overlays;
+    if (availablePlanes.empty())
+        return std::nullopt;
+
+    const uint64_t primaryZpos = drmPrimaryZpos(crtc.get());
+
+    auto hasValidBox = [](const CBox& srcBox, const CBox& dstBox) {
+        if (!std::isfinite(srcBox.x) || !std::isfinite(srcBox.y) || !std::isfinite(srcBox.w) || !std::isfinite(srcBox.h) || !std::isfinite(dstBox.x) ||
+            !std::isfinite(dstBox.y) || !std::isfinite(dstBox.w) || !std::isfinite(dstBox.h))
+            return false;
+        if (srcBox.w <= 0.0 || srcBox.h <= 0.0 || dstBox.w <= 0.0 || dstBox.h <= 0.0)
+            return false;
+        const double srcWScaled = srcBox.w * 65536.0;
+        const double srcHScaled = srcBox.h * 65536.0;
+        if (!std::isfinite(srcWScaled) || !std::isfinite(srcHScaled))
+            return false;
+        constexpr double MAX_FIXED = static_cast<double>(std::numeric_limits<uint32_t>::max());
+        constexpr double MAX_CRTC  = static_cast<double>(std::numeric_limits<int32_t>::max());
+        if (std::llround(std::min(srcWScaled, MAX_FIXED)) <= 0 || std::llround(std::min(srcHScaled, MAX_FIXED)) <= 0)
+            return false;
+        if (std::llround(std::min(dstBox.w, MAX_CRTC)) <= 0 || std::llround(std::min(dstBox.h, MAX_CRTC)) <= 0)
+            return false;
+        return true;
+    };
+
+    std::vector<SDRMCommittedOverlay> resolved;
+    resolved.reserve(requested.size());
+    std::unordered_set<uint32_t> usedPlaneIDs;
+
+    for (const auto& ov : requested) {
+        if (!ov.buffer || !hasValidBox(ov.srcBox, ov.dstBox))
+            return std::nullopt;
+        if (ov.buffer->attachments.has<CDRMBufferUnimportable>())
+            return std::nullopt;
+
+        const bool    needsAlpha = ov.opacity < 1.F;
+        SP<SDRMPlane> bestPlane;
+        int           bestScore = -1;
+
+        for (const auto& plane : availablePlanes) {
+            if (!plane || usedPlaneIDs.contains(plane->id))
+                continue;
+            const bool claimedByOther = std::ranges::any_of(bk->connectors, [&](const auto& other) {
+                if (!other || other.get() == this)
+                    return false;
+                return std::ranges::any_of(other->overlaySlots, [planeId = plane->id](const auto& slot) { return slot.plane && slot.plane->id == planeId; });
+            });
+            if (claimedByOther)
+                continue;
+            if (!planeTakesBuffer(plane, ov.buffer))
+                continue;
+
+            if (needsAlpha && !plane->props.values.alpha)
+                continue;
+
+            if (!drmPlaneCanOverlayPrimary(*plane, primaryZpos))
+                continue;
+
+            int score = 150;
+            if (plane->props.values.zpos) {
+                if (plane->zpos.immutable)
+                    score = (ov.zpos > 0 && plane->zpos.initial == ov.zpos) ? 300 : 200;
+                else
+                    score = 250;
+            }
+
+            if (score > bestScore) {
+                bestScore = score;
+                bestPlane = plane;
+            }
+        }
+
+        if (!bestPlane)
+            return std::nullopt;
+
+        auto fb = CDRMFB::create(ov.buffer, bk, nullptr);
+        if (!fb || fb->dead)
+            return std::nullopt;
+
+        usedPlaneIDs.emplace(bestPlane->id);
+        resolved.emplace_back(SDRMCommittedOverlay{
+            .plane           = std::move(bestPlane),
+            .fb              = std::move(fb),
+            .srcBox          = ov.srcBox,
+            .dstBox          = ov.dstBox,
+            .explicitInFence = ov.explicitInFence,
+            .opacity         = ov.opacity,
+            .colorRange      = ov.colorRange,
+            .zpos            = ov.zpos,
+        });
+    }
+
+    return resolved;
+}
+
+bool Aquamarine::CDRMOutput::hasOverlayPlanes() const {
+    if (!connector || connector->status != DRM_MODE_CONNECTED || !connector->crtc)
+        return false;
+    const auto bk = backend.lock();
+    if (!bk || !bk->atomic)
+        return false;
+
+    const uint64_t primaryZpos = drmPrimaryZpos(connector->crtc.get());
+
+    return std::ranges::any_of(connector->crtc->overlays, [primaryZpos](const auto& p) {
+        return p && !p->formats.empty() && drmPlaneCanOverlayPrimary(*p, primaryZpos);
+    });
+}
+
+std::vector<SDRMFormat> Aquamarine::CDRMOutput::getOverlayFormats() const {
+    if (!connector || connector->status != DRM_MODE_CONNECTED || !connector->crtc)
+        return {};
+    const auto bk = backend.lock();
+    if (!bk || !bk->atomic)
+        return {};
+
+    const uint64_t primaryZpos = drmPrimaryZpos(connector->crtc.get());
+
+    std::vector<SDRMFormat> merged;
+    for (const auto& plane : connector->crtc->overlays) {
+        if (!plane || !drmPlaneCanOverlayPrimary(*plane, primaryZpos))
+            continue;
+        for (const auto& fmt : plane->formats) {
+            auto it = std::ranges::find_if(merged, [&fmt](const auto& e) { return e.drmFormat == fmt.drmFormat; });
+            if (it == merged.end()) {
+                merged.emplace_back(fmt);
+                continue;
+            }
+            for (const auto mod : fmt.modifiers) {
+                if (!std::ranges::contains(it->modifiers, mod))
+                    it->modifiers.emplace_back(mod);
+            }
+        }
+    }
+    return merged;
 }
 
 static std::string canonicalDevicePath(SP<CBackend> backend, const std::string& path) {
@@ -442,10 +595,8 @@ Aquamarine::CDRMBackend::~CDRMBackend() {
     }
 
     connectors.clear();
-
-    for (auto const& plane : planes)
-        eraseDRMPlaneExt(plane.get());
     planes.clear();
+    crtcs.clear();
 
     if (rendererState.allocator)
         rendererState.allocator->destroyBuffers();
@@ -480,7 +631,8 @@ void Aquamarine::CDRMBackend::stopCommitThread() {
             if (DATA->connector && DATA->output && DATA->connector->output == DATA->output) {
                 DATA->connector->applyCommit(DATA->commitData);
                 if (!(DATA->flags & DRM_MODE_PAGE_FLIP_EVENT))
-                    DATA->connector->onPresent(DATA->commitData.primaryFBChanged, DATA->commitData.cursorFBChanged, &DATA->commitData.retiredFBs);
+                    DATA->connector->onPresent(DATA->commitData.primaryFBChanged || DATA->commitData.modeset || !isDRMCursorOnlyCommit(DATA->commitData.committed),
+                                               DATA->commitData.cursorFBChanged, &DATA->commitData.retiredFBs);
                 for (const auto& fb : DATA->commitData.retiredFBs)
                     DATA->connector->releaseFBBuffer(fb);
             }
@@ -489,11 +641,12 @@ void Aquamarine::CDRMBackend::stopCommitThread() {
             DATA->rollbackMgpu();
         }
         DATA->releasePins();
+        if (DATA->connector && DATA->connector->crtc && DATA->connector->crtc->stagedFlip && DATA->connector->crtc->stagedFlip->commitID == result.request->id)
+            DATA->connector->crtc->stagedFlip.reset();
         if (!SUBMITTED && DATA->output && DATA->snapshot)
             DATA->output->state->rearm(*DATA->snapshot);
         if (DATA->output && DATA->output->pendingAsyncCommit == result.request->id) {
-            if (!SUBMITTED || !(DATA->flags & DRM_MODE_PAGE_FLIP_EVENT))
-                DATA->output->pendingAsyncCommit = 0;
+            DATA->output->pendingAsyncCommit = 0;
             DATA->output->events.commitResult.emit(IOutput::SCommitResult{
                 .id           = result.request->id,
                 .status       = SUBMITTED ? IOutput::AQ_OUTPUT_COMMIT_SUBMITTED :
@@ -564,9 +717,63 @@ void Aquamarine::CDRMBackend::flushAsyncCommitEvents() {
     }
 }
 
+static void promoteStagedFlip(const SP<SDRMCRTC>& crtc, const SP<SDRMConnector>& connector, const SDRMCRTC::SStagedFlip& staged) {
+    crtc->armPageFlip(staged.connector, staged.async, staged.flipID, staged.commitID, false);
+    if (staged.earlyValid) {
+        crtc->pendingFlip.early = {
+            .valid = true,
+            .seq   = staged.earlySeq,
+            .sec   = staged.earlySec,
+            .usec  = staged.earlyUsec,
+        };
+    }
+    connector->sched.onFrameSubmitted();
+}
+
+static bool isFormatOnlyFlip(bool atomic, bool enabledState, bool lastCommitNoBuffer, const COutputState::SInternalState& state) {
+    constexpr uint32_t MODESET_PROPERTIES = COutputState::AQ_OUTPUT_STATE_ENABLED | COutputState::AQ_OUTPUT_STATE_MODE | COutputState::AQ_OUTPUT_STATE_HDR |
+        COutputState::AQ_OUTPUT_STATE_WCG | COutputState::AQ_OUTPUT_STATE_MAX_BPC;
+    return atomic && enabledState && state.enabled && !lastCommitNoBuffer && (state.committed & COutputState::AQ_OUTPUT_STATE_FORMAT) &&
+        (state.committed & COutputState::AQ_OUTPUT_STATE_BUFFER) && state.buffer && !(state.committed & MODESET_PROPERTIES);
+}
+
 void Aquamarine::CDRMBackend::dispatchCommitResults() {
     if (!commitThread || m_pendingAsyncCommitEvents > 0)
         return;
+
+    auto timeouts = commitThread->drainTimeouts();
+    if (!timeouts.empty()) {
+        if (!dead && gpu && gpu->fd >= 0) {
+            pollfd pfd{.fd = gpu->fd, .events = POLLIN};
+            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
+                dispatchEvents();
+        }
+
+        for (const auto& timeout : timeouts) {
+            const auto CRTC = crtcByID(timeout.queueKey);
+            if (!CRTC)
+                continue;
+
+            const bool matchesAsync = CRTC->pendingFlip.commitID != 0 && CRTC->pendingFlip.commitID == timeout.commitID;
+            const bool matchesSync  = CRTC->pendingFlip.commitID == 0 && CRTC->syncBlockerID != 0 && CRTC->syncBlockerID == timeout.commitID;
+            if ((!matchesAsync && !matchesSync) || CRTC->pendingFlip.early.valid)
+                continue;
+
+            const auto CONNECTOR = CRTC->pendingFlip.connector.lock();
+            const auto STAGED    = CRTC->takeStagedFlip();
+            log(AQ_LOG_ERROR, std::format("drm: Pageflip timeout on crtc {} (commit {}), invalidating pending frame", timeout.queueKey, timeout.commitID));
+            if (CONNECTOR) {
+                CONNECTOR->invalidateFrame();
+                if (STAGED.has_value()) {
+                    promoteStagedFlip(CRTC, CONNECTOR, *STAGED);
+                } else if (CONNECTOR->output && sessionActive() && CONNECTOR->output->enabledState)
+                    CONNECTOR->output->scheduleFrame(IOutput::AQ_SCHEDULE_NEEDS_FRAME);
+            } else {
+                CRTC->syncBlockerID = 0;
+                CRTC->disarmPageFlip();
+            }
+        }
+    }
 
     auto results = commitThread->drainResults();
     for (auto& result : results) {
@@ -587,7 +794,8 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
                     OUTPUT->state->setExplicitOutFence(std::exchange(data->commitData.outputState.explicitOutFence, -1));
                 CONNECTOR->applyCommit(data->commitData);
                 if (!(data->flags & DRM_MODE_PAGE_FLIP_EVENT))
-                    CONNECTOR->onPresent(data->commitData.primaryFBChanged, data->commitData.cursorFBChanged, &data->commitData.retiredFBs);
+                    CONNECTOR->onPresent(data->commitData.primaryFBChanged || data->commitData.modeset || !isDRMCursorOnlyCommit(data->commitData.committed),
+                                         data->commitData.cursorFBChanged, &data->commitData.retiredFBs);
                 for (const auto& fb : data->commitData.retiredFBs)
                     CONNECTOR->releaseFBBuffer(fb);
             }
@@ -600,9 +808,19 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
         const bool CURRENT = OUTPUT && result.request->ownerID == OUTPUT->asyncOwnerID && OUTPUT->pendingAsyncCommit == result.request->id;
         if (!CURRENT) {
             if (!SUBMITTED && CRTC) {
-                commitThread->releaseQueue(CRTC->id, result.request->id);
-                if (CRTC->pendingFlip.commitID == result.request->id)
-                    CRTC->disarmPageFlip();
+                bool wasStaged = false;
+                if (CRTC->stagedFlip && CRTC->stagedFlip->commitID == result.request->id) {
+                    CRTC->stagedFlip.reset();
+                    wasStaged = true;
+                }
+                if (!wasStaged) {
+                    commitThread->releaseQueue(CRTC->id, result.request->id);
+                    if (CRTC->pendingFlip.commitID == result.request->id) {
+                        CRTC->disarmPageFlip();
+                        if (CONNECTOR)
+                            CONNECTOR->sched.onFrameComplete();
+                    }
+                }
             }
             continue;
         }
@@ -619,15 +837,26 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
             OUTPUT->pendingAsyncCommit = 0;
             if (data->snapshot)
                 OUTPUT->state->rearm(*data->snapshot);
+            bool wasStaged    = false;
+            bool wasArmedFlip = false;
             if (CRTC) {
-                commitThread->releaseQueue(CRTC->id, result.request->id);
-                if (CRTC->pendingFlip.commitID == result.request->id)
-                    CRTC->disarmPageFlip();
+                if (CRTC->stagedFlip && CRTC->stagedFlip->commitID == result.request->id) {
+                    CRTC->stagedFlip.reset();
+                    wasStaged = true;
+                }
+                if (!wasStaged) {
+                    commitThread->releaseQueue(CRTC->id, result.request->id);
+                    if (CRTC->pendingFlip.commitID == result.request->id) {
+                        CRTC->disarmPageFlip();
+                        wasArmedFlip = true;
+                    }
+                }
             }
-            if (CONNECTOR && (data->flags & DRM_MODE_PAGE_FLIP_EVENT))
+            if (CONNECTOR && wasArmedFlip)
                 CONNECTOR->sched.onFrameComplete();
             OUTPUT->events.commitResult.emit(commitResult);
-            OUTPUT->scheduleFrame(IOutput::AQ_SCHEDULE_NEEDS_FRAME);
+            if (!wasStaged || !CONNECTOR || !CONNECTOR->sched.frameInFlight())
+                OUTPUT->scheduleFrame(IOutput::AQ_SCHEDULE_NEEDS_FRAME);
             continue;
         }
 
@@ -637,6 +866,7 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
             continue;
         }
 
+        OUTPUT->pendingAsyncCommit    = 0;
         CRTC->pendingFlip.resultReady = true;
         const auto EARLY              = CRTC->pendingFlip.early;
         const auto FLIP_ID            = *CRTC->pendingFlip.id;
@@ -644,32 +874,6 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
 
         if (EARLY.valid)
             handlePageFlip(FLIP_ID, EARLY.seq, EARLY.sec, EARLY.usec, CRTC->id);
-    }
-
-    auto timeouts = commitThread->drainTimeouts();
-    if (timeouts.empty())
-        return;
-
-    if (!dead && gpu && gpu->fd >= 0) {
-        pollfd pfd{.fd = gpu->fd, .events = POLLIN};
-        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
-            dispatchEvents();
-    }
-
-    for (const auto& timeout : timeouts) {
-        const auto CRTC = crtcByID(timeout.queueKey);
-        if (!CRTC || CRTC->pendingFlip.commitID != timeout.commitID)
-            continue;
-
-        const auto CONNECTOR = CRTC->pendingFlip.connector.lock();
-        log(AQ_LOG_ERROR, std::format("drm: Pageflip timeout on crtc {} (commit {}), invalidating pending frame", timeout.queueKey, timeout.commitID));
-        if (CONNECTOR) {
-            CONNECTOR->invalidateFrame();
-            if (CONNECTOR->output && sessionActive() && CONNECTOR->output->enabledState)
-                CONNECTOR->output->scheduleFrame(IOutput::AQ_SCHEDULE_NEEDS_FRAME);
-        } else {
-            CRTC->disarmPageFlip();
-        }
     }
 }
 
@@ -679,7 +883,7 @@ void Aquamarine::CDRMBackend::log(eBackendLogLevel l, const std::string& s) {
 }
 
 bool Aquamarine::CDRMBackend::sessionActive() {
-    return backend->session->active;
+    return backend && backend->session && backend->session->active;
 }
 
 void Aquamarine::CDRMBackend::restoreAfterVT() {
@@ -897,8 +1101,6 @@ bool Aquamarine::CDRMBackend::initResources() {
     CScopeGuard rollbackGuard([&] {
         if (!success) {
             crtcs.clear();
-            for (const auto& p : planes)
-                eraseDRMPlaneExt(p.get());
             planes.clear();
         }
     });
@@ -1609,6 +1811,12 @@ void Aquamarine::SDRMCRTC::disarmPageFlip() {
     pendingFlip.early.valid = false;
 }
 
+std::optional<SDRMCRTC::SStagedFlip> Aquamarine::SDRMCRTC::takeStagedFlip() {
+    auto staged = std::move(stagedFlip);
+    stagedFlip.reset();
+    return staged;
+}
+
 static CWeakPointer<CDRMBackend> gDispatchingBackend;
 static void                      handlePF(int fd, unsigned seq, unsigned tv_sec, unsigned tv_usec, unsigned crtc_id, void* data) {
     const auto BACKEND = gDispatchingBackend.lock();
@@ -1621,7 +1829,19 @@ static void                      handlePF(int fd, unsigned seq, unsigned tv_sec,
 
 void Aquamarine::CDRMBackend::handlePageFlip(uintptr_t flipID, unsigned int seq, unsigned int sec, unsigned int usec, uint32_t crtcID) {
     const auto CRTC = crtcByID(crtcID);
-    if (!CRTC || !flipID || CRTC->pendingFlip.id != flipID) {
+    if (!CRTC || !flipID) {
+        log(AQ_LOG_DEBUG, std::format("drm: Ignoring a stale pf event, flip {} on crtc {}", flipID, crtcID));
+        return;
+    }
+
+    if (CRTC->pendingFlip.id != flipID) {
+        if (CRTC->stagedFlip && CRTC->stagedFlip->flipID == flipID) {
+            CRTC->stagedFlip->earlyValid = true;
+            CRTC->stagedFlip->earlySeq   = seq;
+            CRTC->stagedFlip->earlySec   = sec;
+            CRTC->stagedFlip->earlyUsec  = usec;
+            return;
+        }
         log(AQ_LOG_DEBUG, std::format("drm: Ignoring a stale pf event, flip {} on crtc {}", flipID, crtcID));
         return;
     }
@@ -1636,25 +1856,28 @@ void Aquamarine::CDRMBackend::handlePageFlip(uintptr_t flipID, unsigned int seq,
         return;
     }
 
-    const auto CONNECTOR = CRTC->pendingFlip.connector.lock();
-    const auto ASYNC     = CRTC->pendingFlip.async;
-    const auto COMMIT_ID = CRTC->pendingFlip.commitID;
+    const auto     CONNECTOR       = CRTC->pendingFlip.connector.lock();
+    const auto     ASYNC           = CRTC->pendingFlip.async;
+    const auto     COMMIT_ID       = CRTC->pendingFlip.commitID;
+    const uint64_t SYNC_BLOCKER_ID = std::exchange(CRTC->syncBlockerID, 0);
+    const uint64_t BLOCKER_ID      = COMMIT_ID ? COMMIT_ID : SYNC_BLOCKER_ID;
     CRTC->disarmPageFlip();
 
-    if (commitThread && COMMIT_ID)
-        commitThread->releaseQueue(crtcID, COMMIT_ID);
-
     if (!CONNECTOR) {
+        if (commitThread && BLOCKER_ID)
+            commitThread->releaseQueue(crtcID, BLOCKER_ID);
         log(AQ_LOG_DEBUG, "drm: Ignoring a pf event whose connector is gone");
         return;
     }
 
-    if (CONNECTOR->output && CONNECTOR->output->pendingAsyncCommit == COMMIT_ID)
+    if (CONNECTOR->output && COMMIT_ID && CONNECTOR->output->pendingAsyncCommit == COMMIT_ID)
         CONNECTOR->output->pendingAsyncCommit = 0;
 
     TRACE(log(AQ_LOG_TRACE, std::format("drm: pf event seq {} sec {} usec {} crtc {}", seq, sec, usec, crtcID)));
 
     if (!CONNECTOR->sched.frameInFlight()) {
+        if (commitThread && BLOCKER_ID)
+            commitThread->releaseQueue(crtcID, BLOCKER_ID);
         log(AQ_LOG_DEBUG, std::format("drm: Ignoring pf event on {}, no frame in flight?", CONNECTOR->szName));
         return;
     }
@@ -1662,15 +1885,27 @@ void Aquamarine::CDRMBackend::handlePageFlip(uintptr_t flipID, unsigned int seq,
     CONNECTOR->sched.onFrameComplete();
 
     if (CONNECTOR->status != DRM_MODE_CONNECTED || !CONNECTOR->crtc || !CONNECTOR->output) {
+        if (commitThread && BLOCKER_ID)
+            commitThread->releaseQueue(crtcID, BLOCKER_ID);
         log(AQ_LOG_DEBUG, "drm: Ignoring a pf event from a disabled crtc / connector");
         return;
     }
 
     CFrameRunningGuard frameRunning(CONNECTOR->sched);
 
-    if (!ASYNC || COMMIT_ID) {
+    if (!ASYNC || COMMIT_ID)
         CONNECTOR->onPresent();
 
+    bool promotedStaged = false;
+    if (const auto STAGED = CRTC->takeStagedFlip(); STAGED.has_value()) {
+        promoteStagedFlip(CRTC, CONNECTOR, *STAGED);
+        promotedStaged = true;
+    }
+
+    if (commitThread && BLOCKER_ID)
+        commitThread->releaseQueue(crtcID, BLOCKER_ID);
+
+    if (!ASYNC || COMMIT_ID) {
         uint32_t flags = IOutput::AQ_OUTPUT_PRESENT_HW_CLOCK | IOutput::AQ_OUTPUT_PRESENT_HW_COMPLETION | IOutput::AQ_OUTPUT_PRESENT_ZEROCOPY;
         if (!ASYNC)
             flags |= IOutput::AQ_OUTPUT_PRESENT_VSYNC;
@@ -1690,7 +1925,7 @@ void Aquamarine::CDRMBackend::handlePageFlip(uintptr_t flipID, unsigned int seq,
         });
     }
 
-    if (sessionActive() && CONNECTOR->output->enabledState && !CONNECTOR->sched.frameScheduled())
+    if (!promotedStaged && !CONNECTOR->sched.frameInFlight() && sessionActive() && CONNECTOR->output->enabledState && !CONNECTOR->sched.frameScheduled())
         CONNECTOR->sched.frameReady.emit();
 }
 
@@ -1881,38 +2116,39 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
     if (props.values.color_range)
         getDRMPlaneColorRange(backend->gpu->fd, props.values.color_range, &colorRange);
 
-    SDRMPlaneExtProps extProps;
-    if (getDRMPlaneExtProps(backend->gpu->fd, id, &extProps)) {
-        if (extProps.colorEncodingProp)
-            getDRMPlaneColorEncoding(backend->gpu->fd, extProps.colorEncodingProp, &extProps);
+    if (props.values.color_encoding)
+        getDRMPlaneColorEncoding(backend->gpu->fd, props.values.color_encoding, this);
+    if (props.values.zpos)
+        getDRMPlaneZpos(backend->gpu->fd, id, props.values.zpos, this);
+    if (props.values.alpha)
+        getDRMPlaneAlpha(backend->gpu->fd, props.values.alpha, this);
+    if (props.values.pixel_blend_mode)
+        getDRMPlanePixelBlendMode(backend->gpu->fd, props.values.pixel_blend_mode, this);
 
-        if (extProps.inFormatsAsyncProp && backend->drmProps.supportsAddFb2Modifiers) {
-            uint64_t asyncBlobID = 0;
-            if (getDRMProp(backend->gpu->fd, id, extProps.inFormatsAsyncProp, &asyncBlobID) && asyncBlobID) {
-                if (auto blob = drmModeGetPropertyBlob(backend->gpu->fd, asyncBlobID); blob) {
-                    drmModeFormatModifierIterator iter = {0};
-                    while (drmModeFormatModifierBlobIterNext(blob, &iter)) {
-                        auto it = std::ranges::find_if(extProps.asyncFormats, [iter](const auto& e) { return e.drmFormat == iter.fmt; });
-                        if (it == extProps.asyncFormats.end())
-                            extProps.asyncFormats.emplace_back(SDRMFormat{.drmFormat = iter.fmt, .modifiers = {iter.mod}});
-                        else if (std::ranges::find(it->modifiers, iter.mod) == it->modifiers.end())
-                            it->modifiers.emplace_back(iter.mod);
-                    }
-                    drmModeFreePropertyBlob(blob);
+    if (props.values.in_formats_async && backend->drmProps.supportsAddFb2Modifiers) {
+        uint64_t asyncBlobID = 0;
+        if (getDRMProp(backend->gpu->fd, id, props.values.in_formats_async, &asyncBlobID) && asyncBlobID) {
+            if (auto blob = drmModeGetPropertyBlob(backend->gpu->fd, asyncBlobID); blob) {
+                drmModeFormatModifierIterator iter = {0};
+                while (drmModeFormatModifierBlobIterNext(blob, &iter)) {
+                    auto it = std::ranges::find_if(asyncFormats, [iter](const auto& e) { return e.drmFormat == iter.fmt; });
+                    if (it == asyncFormats.end())
+                        asyncFormats.emplace_back(SDRMFormat{.drmFormat = iter.fmt, .modifiers = {iter.mod}});
+                    else if (std::ranges::find(it->modifiers, iter.mod) == it->modifiers.end())
+                        it->modifiers.emplace_back(iter.mod);
                 }
+                drmModeFreePropertyBlob(blob);
             }
         }
+    }
 
-        if (extProps.colorEncodingProp || extProps.inFormatsAsyncProp) {
-            backend->backend->log(AQ_LOG_DEBUG,
-                                  std::format("drm: Plane {} ext props: color_encoding={} (bt601={}, bt709={}, bt2020={}), in_formats_async={} ({} formats)", id,
-                                              extProps.colorEncodingProp, extProps.bt601.has_value(), extProps.bt709.has_value(), extProps.bt2020.has_value(),
-                                              extProps.inFormatsAsyncProp, extProps.asyncFormats.size()));
-            setDRMPlaneExt(this, std::move(extProps));
-        } else
-            eraseDRMPlaneExt(this);
-    } else
-        eraseDRMPlaneExt(this);
+    if (props.values.color_encoding || props.values.in_formats_async || props.values.zpos || props.values.alpha || props.values.pixel_blend_mode) {
+        backend->backend->log(AQ_LOG_DEBUG,
+                              std::format("drm: Plane {} extra props: color_encoding={} (bt601={}, bt709={}, bt2020={}), in_formats_async={} ({} formats), zpos={} (imm={}, {}..{}), alpha={}, blend={}",
+                                          id, props.values.color_encoding, colorEncoding.bt601.has_value(), colorEncoding.bt709.has_value(), colorEncoding.bt2020.has_value(),
+                                          props.values.in_formats_async, asyncFormats.size(), props.values.zpos, zpos.immutable, zpos.min, zpos.max, props.values.alpha,
+                                          props.values.pixel_blend_mode));
+    }
 
     if (!getDRMProp(backend->gpu->fd, id, props.values.type, &type))
         return false;
@@ -1971,7 +2207,7 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
         initSizeHints();
 
     for (size_t i = 0; i < backend->crtcs.size(); ++i) {
-        uint32_t crtcBit = (1 << i);
+        uint32_t crtcBit = (1U << i);
         if (!(plane->possible_crtcs & crtcBit))
             continue;
 
@@ -1984,6 +2220,12 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
         if (type == DRM_PLANE_TYPE_CURSOR && !CRTC->cursor) {
             CRTC->cursor = self.lock();
             break;
+        }
+
+        if (type == DRM_PLANE_TYPE_OVERLAY) {
+            auto planeSP = self.lock();
+            if (std::ranges::find(CRTC->overlays, planeSP) == CRTC->overlays.end())
+                CRTC->overlays.emplace_back(std::move(planeSP));
         }
     }
 
@@ -2139,6 +2381,14 @@ void Aquamarine::SDRMConnector::releaseFBReferences(DRMFBList* deferred) {
         clearPlane(crtc->cursor);
         crtc->pendingCursor.reset();
     }
+    for (auto& slot : overlaySlots) {
+        const bool SAME_BUFFER = slot.front == slot.back;
+        if (slot.front)
+            retired.emplace_back(std::move(slot.front));
+        if (slot.back && !SAME_BUFFER)
+            retired.emplace_back(std::move(slot.back));
+    }
+    overlaySlots.clear();
 
     if (deferred) {
         for (auto& fb : retired)
@@ -2152,7 +2402,6 @@ void Aquamarine::SDRMConnector::releaseFBReferences(DRMFBList* deferred) {
 
 Aquamarine::SDRMConnector::~SDRMConnector() {
     disconnect();
-    eraseDRMConnectorCachedFormat(this);
 }
 
 static int32_t calculateRefresh(const drmModeModeInfo& mode) {
@@ -2471,7 +2720,7 @@ bool Aquamarine::SDRMConnector::commitState(SDRMConnectorCommitData& data) {
 
         applyCommit(data);
         if (!(data.flags & DRM_MODE_PAGE_FLIP_EVENT))
-            onPresent(data.primaryFBChanged, data.cursorFBChanged, &data.retiredFBs);
+            onPresent(data.primaryFBChanged || data.modeset || !isDRMCursorOnlyCommit(data.committed), data.cursorFBChanged, &data.retiredFBs);
 
         for (const auto& fb : data.retiredFBs)
             releaseFBBuffer(fb);
@@ -2481,6 +2730,81 @@ bool Aquamarine::SDRMConnector::commitState(SDRMConnectorCommitData& data) {
     }
 
     return ok;
+}
+
+void Aquamarine::SDRMConnector::applyOverlays(bool enable, const std::vector<SDRMCommittedOverlay>& overlays, DRMFBList& retiredFBs) {
+    std::unordered_set<uint32_t> activePlaneIDs;
+    if (enable) {
+        for (const auto& ov : overlays) {
+            if (!ov.plane || !ov.fb)
+                continue;
+
+            activePlaneIDs.emplace(ov.plane->id);
+            auto it = std::ranges::find_if(overlaySlots, [id = ov.plane->id](const auto& s) { return s.plane && s.plane->id == id; });
+            if (it == overlaySlots.end()) {
+                overlaySlots.emplace_back(SDRMOverlayPlaneSlot{.plane = ov.plane});
+                it = std::prev(overlaySlots.end());
+            }
+
+            auto& slot            = *it;
+            slot.plane            = ov.plane;
+            ov.plane->alpha.dirty = ov.opacity < 1.F;
+
+            if (ov.fb == slot.front) {
+                if (slot.back && slot.back != slot.front)
+                    retiredFBs.emplace_back(std::move(slot.back));
+                slot.back    = slot.front;
+                slot.backSet = false;
+            } else {
+                if (slot.back && slot.back != slot.front && slot.back != ov.fb)
+                    retiredFBs.emplace_back(std::move(slot.back));
+                if (slot.back != ov.fb) {
+                    slot.back = ov.fb;
+                    if (auto buf = ov.fb->buffer.lock())
+                        buf->backendPin();
+                }
+                slot.backSet = true;
+            }
+        }
+    }
+
+    for (auto it = overlaySlots.begin(); it != overlaySlots.end();) {
+        if (it->plane && activePlaneIDs.contains(it->plane->id)) {
+            ++it;
+            continue;
+        }
+
+        auto& slot = *it;
+        if (slot.back && slot.back != slot.front)
+            retiredFBs.emplace_back(std::move(slot.back));
+        slot.back.reset();
+        if (slot.front) {
+            slot.backSet = true;
+            ++it;
+        } else {
+            it = overlaySlots.erase(it);
+        }
+    }
+}
+
+void Aquamarine::SDRMConnector::presentOverlays(DRMFBList& retiredFBs) {
+    for (auto it = overlaySlots.begin(); it != overlaySlots.end();) {
+        auto& slot = *it;
+        if (!slot.backSet) {
+            ++it;
+            continue;
+        }
+
+        if (slot.front && slot.front != slot.back)
+            retiredFBs.emplace_back(std::move(slot.front));
+        slot.front   = slot.back;
+        slot.backSet = false;
+
+        if (!slot.front && !slot.back)
+            it = overlaySlots.erase(it);
+        else
+            ++it;
+    }
 }
 
 void Aquamarine::SDRMConnector::applyCommit(SDRMConnectorCommitData& data) {
@@ -2536,6 +2860,9 @@ void Aquamarine::SDRMConnector::applyCommit(SDRMConnectorCommitData& data) {
             crtc->pendingCursor.reset();
     }
 
+    if (data.modeset || !isDRMCursorOnlyCommit(data.committed))
+        applyOverlays(enable, data.overlays, data.retiredFBs);
+
     if (data.committed & COutputState::AQ_OUTPUT_STATE_MODE)
         refresh = calculateRefresh(data.modeInfo);
 
@@ -2578,13 +2905,17 @@ void Aquamarine::SDRMConnector::invalidateFrame() {
     sched.invalidate();
 
     if (crtc && crtc->pendingFlip.connector == self) {
-        const auto COMMIT_ID = crtc->pendingFlip.commitID;
-        if (backend->commitThread && COMMIT_ID)
-            backend->commitThread->releaseQueue(crtc->id, COMMIT_ID);
+        const auto     COMMIT_ID       = crtc->pendingFlip.commitID;
+        const uint64_t SYNC_BLOCKER_ID = std::exchange(crtc->syncBlockerID, 0);
+        const uint64_t BLOCKER_ID      = COMMIT_ID ? COMMIT_ID : SYNC_BLOCKER_ID;
+        if (backend->commitThread && BLOCKER_ID)
+            backend->commitThread->releaseQueue(crtc->id, BLOCKER_ID);
         crtc->disarmPageFlip();
+        crtc->stagedFlip.reset();
 
-        if (output && COMMIT_ID && output->pendingAsyncCommit == COMMIT_ID) {
-            output->pendingAsyncCommit = 0;
+        if (output && COMMIT_ID) {
+            if (output->pendingAsyncCommit == COMMIT_ID)
+                output->pendingAsyncCommit = 0;
 
             timespec when = {};
             clock_gettime(CLOCK_MONOTONIC, &when);
@@ -2621,8 +2952,10 @@ void Aquamarine::SDRMConnector::onPresent(bool primary, bool cursor, DRMFBList* 
         plane->last.reset();
     };
 
-    if (primary)
+    if (primary) {
         presentPlane(crtc->primary);
+        presentOverlays(retired);
+    }
     if (cursor)
         presentPlane(crtc->cursor);
 
@@ -2675,13 +3008,9 @@ bool Aquamarine::CDRMOutput::test() {
     if (!connector->crtc)
         return commitState(true);
 
-    const auto&        STATE              = state->state();
-    const uint32_t     COMMITTED          = STATE.committed;
-    constexpr uint32_t MODESET_PROPERTIES = COutputState::AQ_OUTPUT_STATE_ENABLED | COutputState::AQ_OUTPUT_STATE_MODE | COutputState::AQ_OUTPUT_STATE_HDR |
-        COutputState::AQ_OUTPUT_STATE_WCG | COutputState::AQ_OUTPUT_STATE_MAX_BPC;
-    const bool FORMAT_ONLY_FLIP = backend->atomic && enabledState && STATE.enabled && !lastCommitNoBuffer && (COMMITTED & COutputState::AQ_OUTPUT_STATE_FORMAT) &&
-        (COMMITTED & COutputState::AQ_OUTPUT_STATE_BUFFER) && STATE.buffer && !(COMMITTED & MODESET_PROPERTIES);
-    const bool NEEDS_MODESET = (state->needsReconfig() && !FORMAT_ONLY_FLIP) || lastCommitNoBuffer;
+    const auto& STATE            = state->state();
+    const bool  FORMAT_ONLY_FLIP = isFormatOnlyFlip(backend->atomic, enabledState, lastCommitNoBuffer, STATE);
+    const bool  NEEDS_MODESET    = (state->needsReconfig() && !FORMAT_ONLY_FLIP) || lastCommitNoBuffer;
 
     if (backend->atomic && !NEEDS_MODESET)
         return commitState(true);
@@ -2838,6 +3167,19 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
     else
         data.calculateMode(connector);
 
+    const auto&                       primaryBox        = STATE.primaryBox;
+    const auto&                       requestedOverlays = STATE.overlayPlanes;
+    std::vector<SDRMCommittedOverlay> resolvedOverlays;
+    if (!CURSOR_ONLY && !requestedOverlays.empty()) {
+        auto resolved = connector->resolveOverlayPlanes(requestedOverlays, true, requiresSync);
+        if (!resolved.has_value())
+            return false;
+        resolvedOverlays = std::move(*resolved);
+    }
+
+    data.primaryBox = primaryBox;
+    data.overlays   = std::move(resolvedOverlays);
+
     return true;
 }
 
@@ -2921,10 +3263,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
     }
 
     // a format-only change is just a flip in atomic KMS, if the driver rejects it we retry as a modeset below
-    constexpr uint32_t MODESET_PROPERTIES = COutputState::AQ_OUTPUT_STATE_ENABLED | COutputState::AQ_OUTPUT_STATE_MODE | COutputState::AQ_OUTPUT_STATE_HDR |
-        COutputState::AQ_OUTPUT_STATE_WCG | COutputState::AQ_OUTPUT_STATE_MAX_BPC;
-    const bool FORMAT_ONLY_FLIP = backend->atomic && enabledState && STATE.enabled && !lastCommitNoBuffer && (COMMITTED & COutputState::AQ_OUTPUT_STATE_FORMAT) &&
-        (COMMITTED & COutputState::AQ_OUTPUT_STATE_BUFFER) && STATE.buffer && !(COMMITTED & MODESET_PROPERTIES);
+    const bool FORMAT_ONLY_FLIP = isFormatOnlyFlip(backend->atomic, enabledState, lastCommitNoBuffer, STATE);
 
     const bool NEEDS_RECONFIG = SNAPSHOT.needsReconfig() && !FORMAT_ONLY_FLIP;
     const bool CURSOR_ONLY    = backend->atomic && enabledState && STATE.enabled && !NEEDS_RECONFIG && !lastCommitNoBuffer && isDRMCursorOnlyCommit(COMMITTED);
@@ -3157,13 +3496,30 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
     else
         data.calculateMode(connector);
 
+    const auto&                       primaryBox        = STATE.primaryBox;
+    const auto&                       requestedOverlays = STATE.overlayPlanes;
+    std::vector<SDRMCommittedOverlay> resolvedOverlays;
+    if (STATE.enabled && !CURSOR_ONLY && !requestedOverlays.empty()) {
+        bool dummyRequiresSync = false;
+        auto resolved          = connector->resolveOverlayPlanes(requestedOverlays, false, dummyRequiresSync);
+        if (!resolved.has_value()) {
+            backend->backend->log(AQ_LOG_DEBUG, "drm: Failed to assign requested hardware overlay planes");
+            return false;
+        }
+        resolvedOverlays = std::move(*resolved);
+    }
+    const bool hasOverlays = !resolvedOverlays.empty();
+    data.primaryBox        = primaryBox;
+    data.overlays          = std::move(resolvedOverlays);
+
     // A modeset commit must carry a buffer sized for the new mode: the atomic path
     // derives the plane geometry from it (and legacy SetCrtc has the same requirement),
     // so drivers without plane scaling (e.g. virtio-gpu) reject stale-size buffers,
     // making larger modes unreachable.
     // If the consumer already reconfigured the swapchain to the new size, attach a fresh buffer from it.
     bool acquiredModesetBuffer = false;
-    if (data.modeset && data.mainFB && swapchain && data.mainFB->buffer->size != MODE->pixelSize && swapchain->currentOptions().size == MODE->pixelSize) {
+    if (data.modeset && data.mainFB && !primaryBox.has_value() && swapchain && data.mainFB->buffer->size != MODE->pixelSize &&
+        swapchain->currentOptions().size == MODE->pixelSize) {
         if (auto newBuf = swapchain->next(nullptr); newBuf) {
             if (auto newFB = CDRMFB::create(newBuf, backend, nullptr); newFB && !newFB->dead) {
                 data.mainFB           = std::move(newFB);
@@ -3186,7 +3542,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
     if (acquiredModesetBuffer && (onlyTest || !ok))
         swapchain->rollback();
 
-    if (!ok && !data.modeset && !CURSOR_ONLY && !connector->commitTainted) {
+    if (!ok && !data.modeset && !CURSOR_ONLY && !hasOverlays && !primaryBox.has_value() && !connector->commitTainted) {
         // attempt to re-modeset, however, flip a tainted flag if the modesetting fails
         // to avoid doing this over and over.
         data.modeset  = true;
@@ -3194,7 +3550,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
         data.flags    = onlyTest ? 0 : DRM_MODE_PAGE_FLIP_EVENT;
         ok            = connector->commitState(data);
 
-        if (!ok)
+        if (!ok && !onlyTest)
             connector->commitTainted = true;
     }
 
@@ -3540,8 +3896,15 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
         return {.error = ENOTSUP};
     if (HAS_BUFFER && STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && !(CAPABILITIES & AQ_OUTPUT_COMMIT_CAPABILITY_TEARING))
         return {.error = ENOTSUP};
-    if (pendingAsyncCommit || connector->sched.frameInFlight())
+    if (pendingAsyncCommit || connector->crtc->stagedFlip.has_value())
         return {.error = EBUSY};
+
+    const bool STAGING_BEHIND_FLIGHT = connector->sched.frameInFlight();
+    if (STAGING_BEHIND_FLIGHT) {
+        if (!HAS_BUFFER || CURSOR_ONLY || STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE || !connector->crtc->pendingFlip.id.has_value() ||
+            connector->crtc->pendingFlip.connector != connector || connector->crtc->pendingFlip.async || !connector->crtc->pendingFlip.resultReady)
+            return {.error = EBUSY};
+    }
 
     auto                           asyncData    = makeUnique<CDRMAsyncCommitData>(std::move(SNAPSHOT));
     const auto&                    ASYNC_STATE  = asyncData->snapshot->state();
@@ -3582,11 +3945,17 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
 
     const bool HAS_FLIP_EVENT = (atomicFlags & DRM_MODE_PAGE_FLIP_EVENT) != 0;
 
-    asyncData->output        = self.lock();
-    asyncData->connector     = connector;
-    asyncData->request       = std::move(atomicRequest);
-    asyncData->mainBuffer    = asyncData->commitData.mainFB ? asyncData->commitData.mainFB->buffer.lock() : nullptr;
-    asyncData->cursorBuffer  = asyncData->commitData.cursorFB ? asyncData->commitData.cursorFB->buffer.lock() : nullptr;
+    asyncData->output       = self.lock();
+    asyncData->connector    = connector;
+    asyncData->request      = std::move(atomicRequest);
+    asyncData->mainBuffer   = asyncData->commitData.mainFB ? asyncData->commitData.mainFB->buffer.lock() : nullptr;
+    asyncData->cursorBuffer = asyncData->commitData.cursorFB ? asyncData->commitData.cursorFB->buffer.lock() : nullptr;
+    for (const auto& ov : data.overlays) {
+        if (ov.fb) {
+            if (auto buf = ov.fb->buffer.lock())
+                asyncData->overlayBuffers.emplace_back(std::move(buf));
+        }
+    }
     asyncData->flags         = atomicFlags;
     asyncData->flipID        = HAS_FLIP_EVENT ? backend->nextPageFlipID() : 0;
     asyncData->tearing       = asyncData->commitData.flags & DRM_MODE_PAGE_FLIP_ASYNC;
@@ -3621,8 +3990,28 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
     }
     request->data = std::move(asyncData);
 
+    bool     addedSyncBlocker = false;
+    uint64_t syncBlockerID    = 0;
+    if (STAGING_BEHIND_FLIGHT) {
+        uint64_t blockerID = connector->crtc->pendingFlip.commitID;
+        if (!blockerID) {
+            if (!connector->crtc->syncBlockerID) {
+                const uintptr_t flipID         = *connector->crtc->pendingFlip.id;
+                connector->crtc->syncBlockerID = (1ULL << 63) | static_cast<uint64_t>(flipID ? flipID : 1);
+                addedSyncBlocker               = true;
+            }
+            syncBlockerID = connector->crtc->syncBlockerID;
+            blockerID     = syncBlockerID;
+        }
+        backend->commitThread->ensureQueueBlocked(connector->crtc->id, blockerID, asyncOwnerID);
+    }
+
     const auto COMMIT_ID = backend->commitThread->enqueue(std::move(request));
     if (!COMMIT_ID) {
+        if (addedSyncBlocker) {
+            connector->crtc->syncBlockerID = 0;
+            backend->commitThread->releaseQueue(connector->crtc->id, syncBlockerID);
+        }
         auto* failedData = dynamic_cast<CDRMAsyncCommitData*>(request->data.get());
         if (failedData) {
             failedData->request->rollback(failedData->commitData);
@@ -3633,8 +4022,17 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
     }
     if (HAS_FLIP_EVENT) {
         const bool TEARING = asyncDataPtr->commitData.flags & DRM_MODE_PAGE_FLIP_ASYNC;
-        connector->crtc->armPageFlip(connector, TEARING, asyncDataPtr->flipID, *COMMIT_ID, false);
-        connector->sched.onFrameSubmitted();
+        if (STAGING_BEHIND_FLIGHT) {
+            connector->crtc->stagedFlip = SDRMCRTC::SStagedFlip{
+                .commitID  = *COMMIT_ID,
+                .flipID    = asyncDataPtr->flipID,
+                .async     = TEARING,
+                .connector = connector,
+            };
+        } else {
+            connector->crtc->armPageFlip(connector, TEARING, asyncDataPtr->flipID, *COMMIT_ID, false);
+            connector->sched.onFrameSubmitted();
+        }
     }
     pendingAsyncCommit = *COMMIT_ID;
     state->consume(*asyncDataPtr->snapshot);
