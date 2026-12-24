@@ -2913,8 +2913,8 @@ void Aquamarine::SDRMConnector::invalidateFrame() {
         crtc->disarmPageFlip();
         crtc->stagedFlip.reset();
 
-        if (output && COMMIT_ID) {
-            if (output->pendingAsyncCommit == COMMIT_ID)
+        if (output) {
+            if (COMMIT_ID && output->pendingAsyncCommit == COMMIT_ID)
                 output->pendingAsyncCommit = 0;
 
             timespec when = {};
@@ -3275,7 +3275,8 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
     if (!MODE) // modeless commits are invalid
         return false;
 
-    uint32_t flags = 0;
+    uint32_t flags             = 0;
+    bool     cancelledInFlight = false;
 
     if (!onlyTest) {
         if (NEEDS_RECONFIG) {
@@ -3291,6 +3292,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
             // superseded by this commit. drop it either way; whatever event still arrives no
             // longer matches the crtcs id and is discarded.
             backend->backend->log(AQ_LOG_DEBUG, std::format("drm: page-flip on {} cancelled by modeset, clearing flip state", name));
+            cancelledInFlight = true;
             connector->invalidateFrame();
         }
 
@@ -3565,6 +3567,9 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
 
     if (ok)
         connector->commitTainted = false;
+
+    if (cancelledInFlight && STATE.enabled && !(data.flags & DRM_MODE_PAGE_FLIP_EVENT))
+        scheduleFrame(AQ_SCHEDULE_NEEDS_FRAME);
 
     if (data.flags & DRM_MODE_PAGE_FLIP_ASYNC) {
         // for tearing commits, we will send presentation feedback instantly, and rotate
